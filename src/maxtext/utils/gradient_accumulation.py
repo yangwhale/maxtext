@@ -128,6 +128,19 @@ def gradient_accumulation_loss_and_grad(
   else:
     grad_func = jax.value_and_grad(_scaled_loss_fn, argnums=4, has_aux=True)
 
+  # XLA bug workaround: under pure data parallelism, when the data-parallel all-reduce of a scatter-accumulated gradient
+  # (the float32 token-embedding gradient of embedding_grad_fp32) is moved out of the accumulation loop, the accumulator
+  # on every partition but 0 is zeroed in each iteration instead of once, so all but the last microbatch's contribution
+  # is lost (measured on v5p: data parallelism 8 + GA 2 keeps 0.51 of the embedding-gradient norm). An optimization
+  # barrier on each microbatch gradient blocks that code motion. Only active when all three conditions hold, so every
+  # other configuration compiles the same program as before. embedding_grad_fp32_local_bf16_comm gets the same barrier: its
+  # per-microbatch bfloat16 all-reduce must stay inside the loop (moved out, it would sum the float32 accumulator).
+  barrier_microbatch_grads = (
+      (getattr(config, "embedding_grad_fp32", False) or getattr(config, "embedding_grad_fp32_local_bf16_comm", False))
+      and param_mesh.shape.get("data", 1) > 1
+      and config.gradient_accumulation_steps > 1
+  )
+
   def accumulate_gradient(acc_grad_and_loss, data):
     ga_params = acc_grad_and_loss["ga_params"]
     # Scope double-buffering to model scans, not the enclosing gradient accumulation scan.
@@ -154,6 +167,8 @@ def gradient_accumulation_loss_and_grad(
     acc_grad_and_loss["moe_lb_loss"] += aux["moe_lb_loss"]
     acc_grad_and_loss["indexer_loss"] += aux["indexer_loss"]
     acc_grad_and_loss["mtp_loss"] += aux["mtp_loss"]
+    if barrier_microbatch_grads:
+      cur_batch_gradient = jax.lax.optimization_barrier(cur_batch_gradient)
     acc_grad_and_loss["grad"] = jax.tree_util.tree_map(lambda x, y: x + y, cur_batch_gradient, acc_grad_and_loss["grad"])
     acc_grad_and_loss["total_weights"] += aux["total_weights"]
     return acc_grad_and_loss, aux
