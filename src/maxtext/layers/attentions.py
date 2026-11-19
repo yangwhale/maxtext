@@ -493,6 +493,10 @@ class Attention(nnx.Module):
           epsilon=self.config.normalization_layer_epsilon,
           kernel_axes=("norm",),
           with_scale=with_scale,
+          single_rounding=getattr(self.config, "rmsnorm_single_rounding", False),
+          cotangent_bf16=getattr(self.config, "rmsnorm_cotangent_bf16_rounding", False),
+          scale_grad_fp32=getattr(self.config, "rmsnorm_scale_grad_fp32", False),
+          scale_grad_gpu_order=getattr(self.config, "rmsnorm_scale_grad_gpu_order", False),
           rngs=self.rngs,
       )
       if self.share_kv_layer:
@@ -506,6 +510,10 @@ class Attention(nnx.Module):
             epsilon=self.config.normalization_layer_epsilon,
             kernel_axes=("norm",),
             with_scale=with_scale,
+            single_rounding=getattr(self.config, "rmsnorm_single_rounding", False),
+            cotangent_bf16=getattr(self.config, "rmsnorm_cotangent_bf16_rounding", False),
+            scale_grad_fp32=getattr(self.config, "rmsnorm_scale_grad_fp32", False),
+            scale_grad_gpu_order=getattr(self.config, "rmsnorm_scale_grad_gpu_order", False),
             rngs=self.rngs,
         )
     elif self.is_qwen3_hybrid:
@@ -691,6 +699,7 @@ class Attention(nnx.Module):
         weight_dtype=self.weight_dtype,
         quant=self.quant,
         matmul_precision=self.config.matmul_precision,
+        fp32_accumulation=getattr(self.config, "dense_fp32_accumulation", False),
         use_bias=self.use_bias_in_projections,
         shard_mode=self.config.shard_mode,
         block_size=block_size,
@@ -732,6 +741,7 @@ class Attention(nnx.Module):
         quant=self.quant,
         shard_mode=self.config.shard_mode,
         matmul_precision=self.config.matmul_precision,
+        fp32_accumulation=getattr(self.config, "dense_fp32_accumulation", False),
         use_bias=self.use_bias_in_projections,
         block_size=block_size,
         rngs=self.rngs,
@@ -774,6 +784,7 @@ class Attention(nnx.Module):
         quant=self.quant,
         shard_mode=self.config.shard_mode,
         matmul_precision=self.config.matmul_precision,
+        fp32_accumulation=getattr(self.config, "dense_fp32_accumulation", False),
         use_bias=self.use_bias_in_projections,
         rngs=self.rngs,
     )
@@ -830,6 +841,7 @@ class Attention(nnx.Module):
         quant=self.quant,
         shard_mode=self.config.shard_mode,
         matmul_precision=self.config.matmul_precision,
+        fp32_accumulation=getattr(self.config, "dense_fp32_accumulation", False),
         use_bias=False if self.is_qwen2 else self.use_bias_in_projections,
         block_size=block_size,
         rngs=self.rngs,
@@ -958,6 +970,7 @@ class Attention(nnx.Module):
           truncate=self.config.rope_truncate,
           attention_scaling=self.config.rope_attention_scaling,
           pairwise=self.config.rope_pairwise,
+          bf16_gpu_form=getattr(self.config, "rope_bf16_gpu_form", False),
           shard_mode=self.config.shard_mode,
           rngs=self.rngs,
       )
