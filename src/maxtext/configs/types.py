@@ -4443,6 +4443,394 @@ def _resolved_fsdp_size(mesh_axes: list[str], parallelism: list[int], num_device
 # ----------------------------------------------------------------------------
 
 
+class DsaSparseAttention(BaseModel):
+  """DeepSeek Sparse Attention (DSA) training kernels: kernels/dsa/ and layers/dsa_sparse.py."""
+
+  dsa_sparse_attention: bool = Field(
+      False,
+      description="Experimental (Hunyuan V4 decoder, training, all-gather CP): DeepSeek sparse attention with a"
+      " query-chunked indexer (top-k over the gathered keys), IndexCache groups (one full indexer per group of"
+      " inhomogeneous_layer_cycle_interval layers, the first dense layers full) and the SparseCore-gather sparse MLA"
+      " kernel (maxtext.kernels.dsa) in place of splash.",
+  )
+  dsa_group_size: NonNegativeInt = Field(4, description="DSA IndexCache: MoE layers per group (1 full + rest shared).")
+  dsa_s_expert_wgrad_rs_defer: bool = Field(
+      False,
+      description="float32_expert_weight_grads + moe_concat_wi_before_gather: in a DSA group's shared-layer scan,"
+      " reduce-scatter each layer's routed wi weight gradient in the next backward iteration (the previous layer's"
+      " backward) instead of its own: the gathered gradient is carried across the iteration boundary (cross-layer"
+      " pipelining). Same values.",
+  )
+  dsa_s_layers_unroll_n: PositiveInt = Field(
+      1,
+      description=(
+          "DSA IndexCache: unroll factor of the inner lax.scan over a group's shared layers (1: not unrolled)."
+          " Scheduling only: the same layers run in the same order."
+      ),
+  )
+  dsa_expert_ag_anchor: int = Field(
+      -1,
+      description=(
+          "With moe_expert_ag_group (and moe_expert_ag_scope): >= 0 puts the forward sparse-attention kernel of that"
+          " query chunk (mod dsa_num_chunks; e.g. 7 the last of 8) into the same XLA scheduling group as the layer's"
+          " expert-weight all-gathers, so the latency-hiding scheduler overlaps the gathers with the attention instead"
+          " of issuing them right before the expert gmm. -1: off. Scheduling only."
+      ),
+  )
+  dsa_expert_ag_wo_anchor: int = Field(
+      -1,
+      description="As dsa_expert_ag_anchor, for the moe_expert_ag_wo_group group (another chunk). -1: off.",
+  )
+  dsa_qb: NonNegativeInt = Field(32, description="DSA kernel: queries per union block (M = dsa_qb * heads).")
+  dsa_seg: NonNegativeInt = Field(1024, description="DSA kernel: staged rows per segment.")
+  dsa_num_chunks: NonNegativeInt = Field(8, description="DSA kernel: query chunks per layer (SC / TC overlap).")
+  dsa_cap_frac: float = Field(
+      2.0, description="DSA kernel: segment capacity per chunk = blocks per chunk * dsa_seg_prior * this."
+  )
+  dsa_seg_prior: float = Field(
+      0.0,
+      description="DSA kernel: prior mean segments per block for the capacity (0: 2 * top-k / dsa_seg * 1.5).",
+  )
+  dsa_indexer_q_chunk: NonNegativeInt = Field(1024, description="DSA indexer: query rows per top-k chunk.")
+  dsa_indexer_k_block: NonNegativeInt = Field(2048, description="DSA indexer score kernel: key block.")
+  dsa_indexer_q_block: NonNegativeInt = Field(256, description="DSA indexer score kernel: query block.")
+  dsa_indexer_impl: str = Field(
+      "native",
+      description="DSA indexer scores per query chunk: 'native' (attention_mla.indexer_scores) or 'pallas' (fused kernel).",
+  )
+  dsa_indexer_fp32_scores: bool = Field(
+      False,
+      description="DSA indexer: q, k and the weights in float32 at HIGHEST precision (native scores; with"
+      " dsa_indexer_impl='pallas' the score kernel's q . k in float32 at HIGHEST, weights and sums already float32).",
+  )
+  dsa_topk_impl: str = Field(
+      "lax",
+      description="DSA indexer top-k per query chunk: 'lax' (lax.top_k; a full sort of each row on TPU) or 'tokamax'"
+      " (tokamax radix select on SparseCore; rows tied at the k-th value are selected again by the native rule:"
+      " keys above it, then tied keys in position order).",
+  )
+  dsa_sc_cores: NonNegativeInt = Field(
+      0, description="DSA SparseCore gather / scatter-add kernels: SparseCores they use (0: all; 1 leaves one to the"
+      " collectives offloaded to SparseCore)."
+  )
+  dsa_scatter_inplace: bool = Field(
+      False,
+      description="DSA backward dKV scatter-add: update the f32 accumulator in place and skip the key sub-tiles a"
+      " chunk does not reach (no read / write-back of them); bitwise the same result as the chained per-chunk calls.",
+  )
+  dsa_scatter_prefetch: bool = Field(
+      False,
+      description="DSA in-place dKV scatter-add (dsa_scatter_inplace): issue the next query block's first partial-row"
+      " load before draining the current block's add-DMAs (loads overlap the drain; addition order unchanged, bitwise"
+      " the same).",
+  )
+  dsa_scatter_chunks_per_call: PositiveInt = Field(
+      1,
+      description="DSA backward: query chunks whose partial dL rows one SparseCore dKV scatter-add call consumes"
+      " (1: a call per chunk). More per call: fewer reads / write-backs of the f32 accumulator, more partial rows"
+      " alive. Every key's additions keep the chunk order: bitwise the same.",
+  )
+  dsa_scatter_vec: bool = Field(
+      False,
+      description="DSA in-place dKV scatter-add (dsa_scatter_inplace): add the partial rows with vector instructions"
+      " into each subcore's private accumulator, a 128-column band at a time, so every key's (input, query block)"
+      " addition order is fixed by the program. The add-DMA kernels keep that order only by timing: an indirect"
+      " scatter's wait covers the read of its source, not the write. Bitwise the sums of sc_scatter_add_det.",
+  )
+  dsa_scatter_fence: bool = Field(
+      True,
+      description="DSA dKV scatter-add (the add-DMA kernels): after each query block's adds have read their sources,"
+      " a one-tile push-stream copy into the shared accumulator's discard rows is waited for its write, which fences"
+      " every stream the subcore issued before it; the next block's adds to the same keys start only after these"
+      " landed, so each key's (input, block) addition order is guaranteed instead of resting on timing. In place"
+      " (dsa_scatter_inplace) and in the chained kernel the fence follows every block; the multi-input kernel gets"
+      " it before the copy-back. Same additions as dsa_scatter_vec; costs one small DMA per non-empty block range.",
+  )
+  dsa_topk_fuse_take: bool = Field(
+      True,
+      description="DSA SparseCore top-k (dsa_topk_impl=tokamax): the second stage also reads each row's candidate"
+      " columns and writes the winners' global columns itself, replacing the XLA element gather after it. Same output.",
+  )
+  dsa_topk_rotate_rows: bool = Field(
+      True,
+      description="DSA SparseCore top-k (dsa_topk_impl=tokamax): rotate which of the 32 lanes takes which row each wave"
+      " (row = wave * 32 + (lane + wave) % 32 instead of wave * 32 + lane), so under the causal mask the full and the"
+      " nearly empty slices are spread over the lanes instead of always landing on the same ones. Bitwise the same.",
+  )
+  dsa_scatter_load_slots: int = Field(
+      4,
+      description="DSA in-place dKV scatter-add (dsa_scatter_inplace, add-DMA kernel): partial-row load slots per"
+      " subcore. 2 = one load ahead (the existing schedule). > 2: loads run up to slots - 1 descriptors ahead of the"
+      " adds, across block drains and fences; the adds, their block order and the drain / fence are unchanged, so the"
+      " result is bitwise the same. 640-wide rows with key_tile 2048 fit at most 4 slots in shared memory.",
+  )
+  dsa_gather_streams: PositiveInt = Field(
+      1,
+      description="DSA SparseCore row gather: independent 16-row indirect gathers in flight per pipeline step, written"
+      " back by asynchronous DMAs (1: the original one-gather kernel; at most 4). A copy: bitwise the same rows.",
+  )
+  dsa_inflight: NonNegativeInt = Field(
+      0,
+      description="DSA kernel: query chunks whose SparseCore staging (and backward partial dL rows) may be alive at"
+      " once; 0 keeps the kernel default (2). Larger values give the gathers more slack at the cost of HBM. Only the"
+      " kernel's dependencies change (its outputs are bitwise the same), but the whole step may fuse differently: at"
+      " 256K, 3 measured 2 s slower per step with loss differing at 1.6e-5.",
+  )
+  dsa_bwd_gather_slots: bool = Field(
+      True,
+      description="DSA kernel backward: the chunks' re-gathered rows rotate through dsa_inflight fixed staging buffers"
+      " (chunk n gathers in place into the buffer that chunk n - INFLIGHT's backward kernel hands back as an aliased"
+      " output) instead of an explicit ordering dependency on that kernel's output. The bound on live staging"
+      " is a data dependency on the buffer itself. The partial dL rows keep their explicit dependency.",
+  )
+  dsa_fwd_gather_slots: bool = Field(
+      True,
+      description="DSA kernel forward: the chunks' gathered rows rotate through dsa_inflight fixed staging buffers"
+      " (chunk n gathers in place into the buffer chunk n - INFLIGHT's forward kernel hands back as an aliased output)"
+      " instead of an explicit ordering dependency on that kernel's output.",
+  )
+  dsa_kernel_cost_us: list[float] = Field(
+      default_factory=list,
+      description="DSA TensorCore kernels: [forward, backward] microseconds per capacity segment, reported to the"
+      " scheduler as their cost estimates (empty: no estimate; the scheduler then times them as one cycle).",
+  )
+  dsa_kd_s_layers: bool = Field(
+      False,
+      description="DSA in-kernel KD (dsa_kd_impl='kernel'): the layers that reuse a group's indices also distill the"
+      " group's indexer with their own attention as teacher (one KL per layer, averaged with the others).",
+  )
+  dsa_log_kd_per_layer: bool = Field(
+      False, description="Log every layer's indexer loss (learning/kd/<module path>/<scan index>) besides their mean."
+  )
+  dsa_kd_dense_q_chunk: NonNegativeInt = Field(
+      256, description="DSA dense warm-up indexer loss: queries per chunk of the streamed KL."
+  )
+  dsa_kd_dense_k_block: NonNegativeInt = Field(
+      2048, description="DSA dense warm-up indexer loss: keys per block of the streamed KL."
+  )
+  dsa_kd_impl: str = Field(
+      "union",
+      description="DSA sparse-stage indexer loss: 'union' (per query block over the union of the block's selected keys:"
+      " one gather of the union rows and dense block matmuls), 'gather' (per query, gathering its selected rows) or"
+      " 'kernel' (teacher from the attention kernel's segments, KL in the same segment layout; needs"
+      " dsa_attention_impl='kernel').",
+  )
+  dsa_kd_union_cap: NonNegativeInt = Field(
+      0,
+      description="DSA union KD: static union slots per query block (0: every key a block can select, exact); keys of"
+      " a block past it are left out of that block's loss.",
+  )
+  dsa_warmup_dense_attention: bool = Field(
+      False,
+      description="DSA warm-up (indexer_sparse_training=False): run the main attention dense instead of on the"
+      " indexer's top-k (default: sparse, as the GPU reference implementation and native MaxText).",
+  )
+  dsa_warmup_freeze_routed_bias: bool = Field(
+      False,
+      description="DSA warm-up: do not update the routed experts' bias (default: updated, as the GPU reference).",
+  )
+  dsa_warmup_indexer_only: bool = Field(
+      True,
+      description="DSA dense warm-up: differentiate only the indexer parameters (the other parameters get zero"
+      " gradients and must be frozen by trainable_parameters_mask); the model body runs forward only.",
+  )
+  dsa_kd_dense_impl: str = Field(
+      "pallas",
+      description="DSA warm-up indexer loss: 'xla' (streamed by query chunk and key block) or 'pallas' (TensorCore"
+      " kernels, kernels/dsa/dense_kd.py; key block dsa_kd_dense_k_block, query block dsa_kd_dense_q_block).",
+  )
+  dsa_kd_dense_q_block: int = Field(32, description="DSA warm-up indexer loss kernels: queries per block.")
+  dsa_kd_shared_student: bool = Field(
+      True,
+      description="DSA shared-layer KD (dsa_kd_s_layers): compute the IndexCache group's student once in the owning"
+      " layer and cache its log-probabilities; the shared layers compute only their teacher"
+      " and the student's backward runs once with the summed gradient. False: every layer recomputes the student.",
+  )
+  dsa_kd_student_saved_logq: bool = Field(
+      False,
+      description="DSA shared-student KD (dsa_kd_shared_student): the owning layer's student backward starts from the"
+      " saved log-probabilities instead of re-running the student's forward under jax.checkpoint (a rematerialized"
+      " layer re-runs it once); one custom_vjp for the layer's chunks; log-softmax gradient from exp(logq).",
+  )
+  dsa_kd_student_fused_teacher: bool = Field(
+      False,
+      description="DSA shared-student KD: the group head computes its student first and then its own teacher and KL"
+      " inside the attention kernel as the shared layers do (the dsa_kd_fused shared-layer path, with"
+      " dsa_kd_teacher_in_bwd if set): no second latent gather for the teacher; the KL gradient reaches the student"
+      " through the cached log-probabilities.",
+  )
+  dsa_kd_student_sc_scatter: bool = Field(
+      False,
+      description="DSA shared-student KD with dsa_kd_student_saved_logq: the student's key gradient is summed by the"
+      " SparseCore deterministic scatter-add (the attention's dKV kernel) instead of an XLA scatter (sort + scatter"
+      " over the whole segment capacity); bitwise reproducible, summation order differs from the XLA scatter. Faster in"
+      " an isolated layer, slower in a full model (SparseCore is shared with the MoE / weight collectives: 32K"
+      " +0.37 s / step); keep off there.",
+  )
+  dsa_kd_student_dk_transpose: bool = Field(
+      False,
+      description="DSA KD student backward kernel: form dk as (qi^T . da)^T instead of da^T . qi (transposes the"
+      " small (D, SEG) result, not the whole (QB * J, SEG) da). Bitwise the same on TPU (single layer 64K F layer"
+      " with KD -9.6 ms).",
+  )
+  dsa_keep_every_block: bool = Field(
+      True,
+      description="DSA metadata: on capacity overflow every query block keeps at least one segment (no-op without"
+      " overflow).",
+  )
+  dsa_topk_row_lengths: bool = Field(
+      False,
+      description="DSA radix top-k: pass each query's causal row length (position + 1) so the SparseCore select skips"
+      " the keys past it (same selected set).",
+  )
+  dsa_topk_ordered: bool = Field(
+      False,
+      description="DSA radix top-k (dsa_topk_impl='tokamax'): the SparseCore select of kernels/dsa/sc_topk.py, which"
+      " returns the native selection (ties at the k-th score in position order) ascending with invalid entries at the"
+      " tail; masked scores are written as -inf. No sort, tie check or second select afterwards. Same selected set.",
+  )
+  dsa_topk_check: bool = Field(
+      False,
+      description="DSA ordered top-k: also run the previous select (radix + positional tie repair + sort) on the same"
+      " scores and log the number of differing (index, valid) entries as dsa_topk_mismatch (diagnostic, costs time).",
+  )
+  dsa_indexer_pipeline: bool = Field(
+      False,
+      description="DSA indexer: software-pipeline the query chunks (the scores of chunk i + 1 are computed while"
+      " chunk i is selected on SparseCore); keeps two score buffers alive. Same result.",
+  )
+  dsa_indexer_pipeline_group: bool = Field(
+      True,
+      description="DSA indexer pipeline on the ordered SparseCore select: put the next chunk's score kernel and this"
+      " chunk's first select pass in one XLA scheduling group (so they overlap).",
+  )
+  dsa_kd_fused: bool = Field(
+      False,
+      description="DSA in-kernel KD (dsa_kd_impl='kernel'): compute the teacher and the KL inside the attention"
+      " kernel's forward / backward on its own staged rows (no separate teacher gather). With the cached student"
+      " (dsa_kd_shared_student) this covers the IndexCache group's shared layers; the F layer keeps the separate path.",
+  )
+  dsa_kd_kl_in_kernel: bool = Field(
+      False,
+      description="DSA in-kernel shared-student KD with the teacher from the backward kernel (dsa_kd_fused,"
+      " dsa_kd_teacher_in_bwd): form the KL against the cached student and its logq gradient inside the backward"
+      " kernel too (no teacher written to HBM, no separate XLA KL pass).",
+  )
+  dsa_q_rowmajor: bool = Field(
+      False,
+      description="DSA sparse attention: constrain q_abs to the row-major layout the kernels read (the absorbed-q"
+      " einsum then produces it directly), instead of XLA's preferred dot layout plus a relayout copy of the whole"
+      " q per layer (single layer 64K: 4.1 ms copy; the full model shows the same copy per layer).",
+  )
+  dsa_q_split: bool = Field(
+      False,
+      description="DSA sparse attention: hand the sparse kernels the absorbed query as its two pieces, q_lat"
+      " [.., 512] and the rotated q_pe [.., 64], and take dQ back as the same two pieces (the kernels join them in"
+      " VMEM), so the layer builds no [.., 576] q (no concatenate before the kernels, no dQ split after) and q is"
+      " not concatenated to [q_nope, q_pe] and split again between the query projection and the absorbed matmul."
+      " Bitwise the same as off.",
+  )
+  dsa_kd_bwd_gate: bool = Field(
+      True,
+      description="DSA in-kernel KD backward: chunk n's latent re-gather also waits for chunk n - INFLIGHT's KL"
+      " gradient (bounds the live KD intermediates). False: only the dQ / partial-dL gates order the gathers"
+      " (bitwise the same; single layer, CP = 1, 64K: S layer with KD -5 ms).",
+  )
+  dsa_kd_teacher_bwd_only: bool = Field(
+      True,
+      description="DSA in-kernel shared-student KD (dsa_kd_fused, IndexCache groups): in training, compute the"
+      " teachers and KLs in the backward only (no forward teacher); the forward's KD loss term is 0 with the same"
+      " gradient, and the logged indexer loss comes from a probe's gradient. Eval and other non-differentiating"
+      " callers keep the forward KD. Per-layer KD logging (dsa_log_kd_per_layer) then shows 0 for these layers.",
+  )
+  dsa_kd_teacher_in_bwd: bool = Field(
+      False,
+      description="DSA in-kernel KD (dsa_kd_fused): take the backward's teacher from the backward kernel's own"
+      " probabilities (times exp(lse - lse without the sink)) instead of a separate teacher pass; last-bit rounding of"
+      " the teacher used for the KL gradient differs, the forward's teacher and loss do not.",
+  )
+  dsa_kd_lse_ns_own_max: bool = Field(
+      False,
+      description="DSA kernel forward: sum the lse without the sink (the sparse KD teacher's normalizer) under the max"
+      " logit without the sink instead of the running max with it. Exact when a sink exceeds every selected logit of a"
+      " row by more than ~87 (the default underflows there: the teacher loses its normalization or becomes 0); last-bit"
+      " rounding of the teacher differs otherwise.",
+  )
+  dsa_lane_stats: bool = Field(
+      True,
+      description="DSA kernel forward: keep the online-softmax running max / sums lane-replicated (rows x 128, as"
+      " splash) instead of one lane; bitwise the same outputs.",
+  )
+  dsa_zero_dropped: bool = Field(
+      False,
+      description="DSA kernel: on capacity overflow without replay, rows of never-visited query blocks read as empty"
+      " rows (o = 0, lse = sink, dQ = 0); bitwise no-op without overflow. Not needed with"
+      " the default metadata, where every query block keeps at least one segment on overflow.",
+  )
+  dsa_attention_impl: str = Field(
+      "kernel",
+      description="DSA attention: 'kernel' (SparseCore gather + TensorCore, v7x), 'tc' (TensorCore-only v2 kernel, latent"
+      " in VMEM: short sequences) or 'ref' (XLA by query chunk; fallback without SparseCore, slow).",
+  )
+  dsa_log_stats: bool = Field(False, description="DSA: log union-size / overflow statistics.")
+  dsa_capacity_replay: bool = Field(
+      False,
+      description="DSA: when a chunk's union needs more segments than its capacity, roll the step back and replay it"
+      " with a retry program built with dsa_replay_cap_frac (the moe_dropless_fallback='step' mechanism).",
+  )
+  dsa_replay_cap_frac: float = Field(4.0, description="DSA: dsa_cap_frac of the replay program.")
+  dsa_stats_deferred: bool = Field(
+      False,
+      description="DSA: no scalar collectives in the layers for the statistics. Each indexer layer returns its"
+      " statistics per device (reduced once per step, with the step's metrics: same sums / maxima, so the overflow"
+      " flag of dsa_capacity_replay is unchanged), and the KD loss normalizer (queries with a selected key, over the"
+      " mesh) is computed from the segment tables next to the top-k and saved with them, so the rematerialized layer"
+      " does not reduce it again in the backward. Same training numerics.",
+  )
+  dsa_topk_skip_replay: bool = Field(
+      False,
+      description="DSA performance runs with dsa_replay_select only: skip the indexer's top-k select (the replayed"
+      " selection replaces it anyway); the score kernel still runs. Measures the select's whole cost (SparseCore"
+      " queue and TensorCore waits): the ceiling of what moving the select elsewhere could save.",
+  )
+  dsa_synth_select: bool = Field(
+      False,
+      description="DSA performance runs: take the top-k on a synthetic score with the real indexer's selection statistics"
+      " (layers/dsa_sparse.py) instead of the randomly initialised indexer's; the indexer is still computed.",
+  )
+  dsa_replay_select: str = Field(
+      "",
+      description="DSA performance tests only: directory of replayed top-k indices (d<doc>.l<slab>.npy, [S, k] int32,"
+      " ascending, -1 = no key) captured from a trained indexer; owning layers use them instead of the indexer's"
+      " selection (the indexer is still computed). Empty = off.",
+  )
+  dsa_replay_select_layers: int = Field(0, description="dsa_replay_select: captured layer slabs (owning layers cycle).")
+  dsa_replay_select_docs: int = Field(0, description="dsa_replay_select: documents (batch row b replays b mod docs).")
+  dsa_synth_a: float = Field(2.2, description="DSA synthetic selection: distance weight A.")
+  dsa_synth_b: float = Field(2.0, description="DSA synthetic selection: shared key saliency weight B.")
+  dsa_synth_d0: float = Field(32.0, description="DSA synthetic selection: distance scale D0.")
+  dsa_kd_rows_from_bwd: bool = Field(
+      False,
+      description="dsa_kd_teacher_bwd_only with dsa_stats_deferred: take the backward-only KD normaliser (rows) from"
+      " the backward's own psum instead of the value saved next to the forward top-k (one scalar psum per layer;"
+      " same value). The forward then neither computes nor saves it.",
+  )
+  dsa_kd_rows_from_meta: bool = Field(
+      False,
+      description="IndexCache shared layers with the group's cached student (dsa_kd_shared_student): take the"
+      " per-chunk KD rows (queries with a selected key) from the layer's own segment tables (dsa_sparse.meta_rows)"
+      " instead of the group head's student rows carried to them in the IndexCache state. Same value.",
+  )
+  dsa_kd_logq_recompute: bool = Field(
+      False,
+      description="Scanned IndexCache groups with the group's cached student (dsa_kd_shared_student, kernel KD):"
+      " the group head's student log-probabilities are not kept for the shared layers' backward; a custom_vjp over"
+      " the group's shared layers recomputes them (indexer key gather + student forward) at the start of the"
+      " group's backward from the head's indexer outputs (qi, wi, local ki, kept instead: ~1/6 of the size). Same"
+      " values; needs remat of the shared layers.",
+  )
+
+
 class MaxTextConfig(
     # Run and Checkpointing
     RunInfo,
@@ -4461,6 +4849,7 @@ class MaxTextConfig(
     # Attention Mechanisms
     Attention,
     MlaAttention,
+    DsaSparseAttention,
     CompressedAttention,
     MoBa,
     AttentionIndexer,
@@ -5026,6 +5415,88 @@ class MaxTextConfig(
           "shard_embed_moe_on_fsdp requires quantization to be specified and "
           "weight_quantization_calibration_method to be fixed (static scaling mode)."
       )
+    return self
+
+  @model_validator(mode="after")
+  def validate_dsa_sparse_attention(self) -> "MaxTextConfig":
+    """Value checks of the dsa_* keys (with dsa_sparse_attention): choices, ranges and combinations the kernels need.
+
+    Shape conditions that depend on the mesh (the local sequence a multiple of dsa_qb * dsa_num_chunks, an even
+    local sequence under load-balanced context parallelism) are checked where the shapes are known
+    (kernels/dsa/sparse_mla_sc.chunk_metas_fast, layers/dsa_sparse.local_token_index)."""
+    if not self.dsa_sparse_attention:
+      return self
+    choices = {
+        "dsa_attention_impl": ("kernel", "tc", "ref"),
+        "dsa_indexer_impl": ("native", "pallas", "pallas_interpret", "xla"),
+        "dsa_topk_impl": ("lax", "tokamax", "tokamax_xla"),
+        "dsa_kd_dense_impl": ("xla", "pallas"),
+    }
+    for key, allowed in choices.items():
+      if getattr(self, key) not in allowed:
+        raise ValueError(f"`{key}` must be one of {allowed}, got {getattr(self, key)!r}.")
+    if self.dsa_replay_select and (self.dsa_replay_select_layers <= 0 or self.dsa_replay_select_docs <= 0):
+      raise ValueError("`dsa_replay_select` needs `dsa_replay_select_layers` and `dsa_replay_select_docs` > 0.")
+    if not 1 <= self.dsa_qb <= 32:
+      raise ValueError(f"`dsa_qb` must be in [1, 32] (query membership bits are one int32), got {self.dsa_qb}.")
+    if self.dsa_seg <= 0 or self.dsa_seg % 128:
+      raise ValueError(f"`dsa_seg` must be a positive multiple of 128, got {self.dsa_seg}.")
+    for key in ("dsa_num_chunks", "dsa_indexer_q_chunk", "dsa_indexer_k_block", "dsa_indexer_q_block",
+                "dsa_kd_dense_q_chunk", "dsa_kd_dense_k_block", "dsa_kd_dense_q_block", "dsa_group_size"):
+      if getattr(self, key) <= 0:
+        raise ValueError(f"`{key}` must be positive, got {getattr(self, key)}.")
+    for key in ("dsa_cap_frac", "dsa_replay_cap_frac"):
+      if not getattr(self, key) > 0:
+        raise ValueError(f"`{key}` must be positive, got {getattr(self, key)}.")
+    if self.dsa_seg_prior < 0:
+      raise ValueError(f"`dsa_seg_prior` must be >= 0 (0: derived from indexer_topk), got {self.dsa_seg_prior}.")
+    if len(self.dsa_kernel_cost_us) not in (0, 2):
+      raise ValueError(
+          f"`dsa_kernel_cost_us` takes [forward, backward] microseconds per segment or nothing, got"
+          f" {self.dsa_kernel_cost_us}."
+      )
+    if self.dsa_kd_fused and self.dsa_kd_impl != "kernel":
+      raise ValueError("`dsa_kd_fused=True` computes the KD inside the attention kernel: set `dsa_kd_impl='kernel'`.")
+    if self.dsa_capacity_replay and self.dsa_attention_impl != "kernel":
+      raise ValueError("`dsa_capacity_replay=True` replays the kernel's segment capacity: set `dsa_attention_impl='kernel'`.")
+    return self
+
+  @model_validator(mode="after")
+  def validate_dsa_combinations(self) -> "MaxTextConfig":
+    """Combinations of the dsa_* keys."""
+    if self.dsa_sparse_attention and not self.use_indexer:
+      raise ValueError("`dsa_sparse_attention=True` uses the native indexer: set `use_indexer=True`.")
+    if self.dsa_sparse_attention and self.dsa_attention_impl == "tc" and self.use_qk_clip:
+      raise ValueError("`dsa_attention_impl='tc'` has no per-head max logit output: QK-Clip is not supported there.")
+    if self.dsa_sparse_attention and self.dsa_kd_impl == "kernel" and self.dsa_attention_impl != "kernel":
+      raise ValueError("`dsa_kd_impl='kernel'` takes the teacher from the attention kernel: set `dsa_attention_impl='kernel'`.")
+    if self.dsa_scatter_load_slots < 2:
+      raise ValueError("`dsa_scatter_load_slots` must be >= 2.")
+    if self.dsa_scatter_vec and not self.dsa_scatter_inplace:
+      raise ValueError("`dsa_scatter_vec=True` is a mode of the in-place dKV scatter: set `dsa_scatter_inplace=True`.")
+    if self.dsa_gather_streams > 4:
+      raise ValueError(f"`dsa_gather_streams` is at most 4 (more concurrent indirect gathers hang on TPU7x), got {self.dsa_gather_streams}.")
+    if self.dsa_scatter_prefetch and not self.dsa_scatter_inplace:
+      raise ValueError("`dsa_scatter_prefetch=True` is a mode of the in-place dKV scatter: set `dsa_scatter_inplace=True`.")
+    if self.dsa_kd_s_layers and self.dsa_kd_impl != "kernel":
+      raise ValueError("`dsa_kd_s_layers=True` needs the in-kernel teacher: set `dsa_kd_impl='kernel'`.")
+    if self.dsa_kd_impl not in ("union", "gather", "kernel"):
+      raise ValueError(f"`dsa_kd_impl` must be 'union', 'gather' or 'kernel', got {self.dsa_kd_impl!r}.")
+    if self.dsa_topk_ordered and self.dsa_topk_impl not in ("tokamax", "tokamax_xla"):
+      raise ValueError(
+          "`dsa_topk_ordered=True` is the SparseCore radix select: set `dsa_topk_impl='tokamax'` ('tokamax_xla': the"
+          " same contract in plain JAX, for CPU)."
+      )
+    if self.dsa_topk_ordered and self.indexer_use_approx_top_k:
+      raise ValueError("`dsa_topk_ordered=True` is an exact top-k: it cannot be combined with `indexer_use_approx_top_k`.")
+    if self.dsa_topk_ordered and self.dsa_indexer_impl not in ("pallas", "pallas_interpret"):
+      raise ValueError("`dsa_topk_ordered=True` needs the -inf masked scores of `dsa_indexer_impl='pallas'`.")
+    if self.dsa_topk_ordered and (self.indexer_topk % 16 or not 0 < self.indexer_topk <= 4096):
+      raise ValueError(f"`dsa_topk_ordered=True` needs `indexer_topk` a multiple of 16 in (0, 4096], got {self.indexer_topk}.")
+    if self.dsa_topk_skip_replay and not self.dsa_replay_select:
+      raise ValueError("`dsa_topk_skip_replay=True` drops the indexer's selection: only with `dsa_replay_select`.")
+    if self.dsa_topk_check and not self.dsa_topk_ordered:
+      raise ValueError("`dsa_topk_check=True` compares the ordered select with the previous one: set `dsa_topk_ordered=True`.")
     return self
 
   @model_validator(mode="after")

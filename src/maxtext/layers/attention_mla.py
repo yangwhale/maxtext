@@ -520,6 +520,50 @@ class Indexer(nnx.Module):
     return indexer_mask, topk_indices, indexer_score
 
 
+def indexer_scores(q: Array, k: Array, weights: Array, head_chunk_size: int, precision) -> Array:
+  """Index scores sum_h weights[b, t, h] * ReLU(q[b, t, h] . k[b, s]) -> [b, t, s] (step 5 of `Indexer`).
+
+  When head_chunk_size > 0, compute Index Scores by chunking the 'heads' dimension to reduce memory: the naive
+  evaluation materializes [b, t, s, h]; jax.lax.scan computes the score iteratively over head chunks.
+  """
+  b, t, h, d = q.shape
+
+  def chunked_head_loop(chunk_size):
+
+    num_chunks = h // chunk_size
+    # q: [b, t, h, d] -> [h, b, t, d] -> [num_chunks, head_chunk_size, b, t, d]
+    q_h = q.transpose(2, 0, 1, 3).reshape(num_chunks, chunk_size, b, t, d)
+    # weights: [b, t, h] -> [h, b, t] -> [num_chunks, head_chunk_size, b, t]
+    w_h = weights.transpose(2, 0, 1).reshape(num_chunks, chunk_size, b, t)
+
+    def scan_body_indexer(carry, xs):
+      q_c = xs["q"]  # [h_chunk, b, t, d]
+      w_c = xs["w"]  # [h_chunk, b, t]
+
+      # Directly use the chunked shapes in einsum to avoid transposes inside the loop
+      logits_inner = jnp.einsum("hbtd, bsd -> btsh", q_c, k, precision=precision)
+      logits_inner = jax.nn.relu(logits_inner)
+
+      score_chunk = jnp.einsum(
+          "btsh, hbt -> bts",
+          logits_inner,
+          w_c,
+          precision=precision,
+      )
+      return carry + score_chunk.astype(jnp.float32), None
+
+    init_score = jnp.zeros((b, t, k.shape[1]), dtype=jnp.float32)
+    idx_score, _ = jax.lax.scan(jax.checkpoint(scan_body_indexer), init_score, {"q": q_h, "w": w_h})
+    return idx_score.astype(q.dtype)
+
+  if head_chunk_size > 0:
+    return chunked_head_loop(head_chunk_size)
+  # Aggregate head-wise logits: logits @ weights natively
+  logits = jnp.einsum("bthd, bsd -> btsh", q, k, precision=precision)
+  logits = jax.nn.relu(logits)
+  return jnp.einsum("btsh, bth -> bts", logits, weights, precision=precision)
+
+
 class MLA(Attention):
   """Multi-Head Latent Attention (MLA) layer."""
 

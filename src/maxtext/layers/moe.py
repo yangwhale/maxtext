@@ -99,6 +99,13 @@ def clip_swiglu_inputs(layer_w0, layer_w1, limit, inclusive_grad=False):
   return jnp.clip(layer_w0, min=None, max=limit), jnp.clip(layer_w1, min=-limit, max=limit)
 
 
+def expert_ag_metadata(config, which="wi"):  # pylint: disable=unused-argument
+  """Frontend attributes for the expert-weight all-gathers of the current layer, read by layers/dsa_sparse.py to
+  anchor them on a sparse-attention kernel (dsa_expert_ag_anchor). This branch has no expert all-gather scheduling
+  annotations, so there are none and no anchor is set."""
+  return ()
+
+
 @struct.dataclass
 class RouteMetadata:
   """EP communication state needed to undo the forward all-to-all after expert computation."""

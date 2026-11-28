@@ -65,3 +65,36 @@ Diagnostics (no numerical effect): `debug_forced_routing_deepseek`, `debug_force
 Diagnostic numerics probes (change rounding only to locate a difference, not for production): `rmsnorm_cotangent_bf16_rounding`,
 `rmsnorm_final_rounding`, `rope_bf16_gpu_form`, `hc_head_force_bf16_rounding` (`_forward_only`),
 `mtp_hc_head_param_stop_gradient`.
+
+## Branch `hunyuan4-dsa`: DSA sparse-attention training kernels
+
+The `hunyuan4-dsa` branch is this branch plus the DeepSeek Sparse Attention (DSA) training kernels we use for
+Hunyuan 4 at long context on TPU7x: the main attention runs only on the indexer's top-k keys, with the gather /
+scatter of the selected key rows on SparseCore and the attention math on TensorCore.
+
+- `src/maxtext/kernels/dsa/`: the sparse MLA kernels (`sparse_mla_sc.py`: SparseCore gather, in-place dKV
+  scatter-add, chunked forward / backward with a custom VJP; `sparse_mla_tc.py`: the TensorCore Pallas kernels),
+  the union / segment metadata (`meta.py`, `bitonic.py`), the SparseCore top-k (`sc_topk.py`) and the streamed
+  dense indexer distillation (`dense_kd.py`).
+- `src/maxtext/layers/dsa_sparse.py`: the layer-level entry points (indexer scoring and top-k by query chunk,
+  union metadata, the sparse attention with its in-kernel indexer KL, the XLA reference paths).
+- The `dsa_*` configuration keys (`src/maxtext/configs/types.py` class `DsaSparseAttention`, defaults in
+  `base.yml`), with the current recommended settings as defaults: among them `dsa_scatter_fence` (SparseCore write
+  fence between query blocks in the in-place dKV scatter-add), `dsa_bwd_gather_slots` / `dsa_fwd_gather_slots`
+  (staging in fixed rotating buffers: chunk n gathers in place into the buffer chunk n - `dsa_inflight` hands back),
+  `dsa_scatter_load_slots`, `dsa_topk_rotate_rows`, `dsa_topk_fuse_take`.
+- Unit tests in `tests/unit/dsa_*_test.py` (CPU: TensorCore kernels in Pallas interpret mode, SparseCore gather and
+  scatter replaced by XLA stand-ins); the MRoPE test that sits in `dsa_q_split_test.py` in our development tree is left out,
+  as the MRoPE it tests is not in this branch).
+
+Not included yet: the decoder wiring that turns `dsa_sparse_attention=True` on in the Hy4 decoder of this branch
+(IndexCache groups carrying the top-k state, the group-level indexer KD, the training-loop statistics). The keys are
+there and validated, but the decoder does not call the kernels yet.
+
+The kernel code is that of our development commit `509b0e00a`: comments, docstrings, some configuration
+descriptions and two test names were reworded; `kernels/dsa/` and `layers/dsa_sparse.py` are otherwise identical
+(same AST without docstrings; an offline TPU7x compile of the sparse MLA forward and backward with the default
+`dsa_*` settings gives the same optimized HLO apart from source locations). Outside those, the branch adds only
+`attention_mla.indexer_scores` and a stub `moe.expert_ag_metadata` that `dsa_sparse.py` imports. It was developed
+against jax 0.12.1, libtpu 0.0.53.1 and tokamax 0.0.17 (`dsa_topk_impl="tokamax"` uses
+tokamax's top-k).

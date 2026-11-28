@@ -235,6 +235,86 @@ cast_logits_to_fp32: true # whether to cast the logits to fp32. the higher preci
 float32_qk_product: false # in dot_product attention, whether to cast to fp32 the inputs to qk product
 float32_logits: false # in dot_product attention, whether to cast to fp32 the inputs to softmax
 mla_qk_head_chunk_size: 0 # Limits HBM footprint by sequentially evaluating the QK matrix in the MLA Indexer (DeepSeek-V3 / DeepSeek-V3.2) across the unsharded local heads dimension natively.
+# DeepSeek Sparse Attention (DSA) training kernels (kernels/dsa/, layers/dsa_sparse.py).
+dsa_kd_rows_from_bwd: false # dsa_kd_teacher_bwd_only with dsa_stats_deferred: the backward-only KD normaliser from the backward's own psum instead of the rows saved in the forward (one scalar psum per layer; same value; the forward then neither computes nor saves it)
+dsa_kd_rows_from_meta: false # IndexCache shared layers with the group's cached student: the per-chunk KD rows from the layer's own segment tables instead of the group head's student rows carried in the IndexCache state (same value)
+dsa_kd_logq_recompute: false # scanned IndexCache groups with the cached shared student: recompute the group head's student logq in the backward of the group's shared layers (custom_vjp) instead of keeping it across the forward; keeps qi / wi / local ki instead (same values)
+dsa_sparse_attention: false
+dsa_group_size: 4
+dsa_s_expert_wgrad_rs_defer: false # DSA shared-layer scan: reduce-scatter each layer's routed wi weight gradient in the next backward iteration (cross-layer pipelining; same values)
+dsa_s_layers_unroll_n: 1 # unroll factor of a DSA group's shared-layer scan (scheduling only)
+dsa_expert_ag_anchor: -1 # >=0: that chunk's forward sparse kernel joins the expert all-gather scheduling group (scheduling only)
+dsa_expert_ag_wo_anchor: -1 # as dsa_expert_ag_anchor for the wo group
+dsa_qb: 32
+dsa_seg: 1024
+dsa_num_chunks: 8
+dsa_cap_frac: 2.0
+dsa_seg_prior: 0.0
+dsa_indexer_q_chunk: 1024
+dsa_indexer_k_block: 2048
+dsa_indexer_q_block: 256
+dsa_indexer_impl: "native"
+dsa_indexer_fp32_scores: false
+dsa_topk_impl: "lax"
+dsa_sc_cores: 0
+dsa_kernel_cost_us: []
+dsa_scatter_inplace: false
+dsa_scatter_prefetch: false
+dsa_scatter_vec: false
+dsa_scatter_fence: true # dKV scatter-add: push-stream write fence after each query block's adds (types.py)
+dsa_topk_fuse_take: true # DSA SparseCore top-k: second stage writes global columns (no XLA gather after it; same output)
+dsa_topk_rotate_rows: true # DSA SparseCore top-k: rotate lane-to-row mapping per wave (bitwise the same)
+dsa_scatter_load_slots: 4 # in-place dKV scatter: partial-row load slots (loads run ahead of the adds; bitwise the same)
+dsa_inflight: 0
+dsa_bwd_gather_slots: true
+dsa_fwd_gather_slots: true
+dsa_gather_streams: 1
+dsa_scatter_chunks_per_call: 1
+dsa_kd_s_layers: false
+dsa_log_kd_per_layer: false
+dsa_kd_dense_q_chunk: 256
+dsa_kd_dense_k_block: 2048
+dsa_kd_impl: "union"
+dsa_kd_union_cap: 0
+dsa_warmup_dense_attention: false
+dsa_warmup_freeze_routed_bias: false
+dsa_warmup_indexer_only: true
+dsa_kd_dense_impl: "pallas"
+dsa_kd_dense_q_block: 32
+dsa_kd_shared_student: true
+dsa_kd_student_saved_logq: false
+dsa_kd_student_fused_teacher: false
+dsa_kd_student_sc_scatter: false
+dsa_kd_student_dk_transpose: false
+dsa_keep_every_block: true
+dsa_topk_row_lengths: false
+dsa_topk_ordered: false
+dsa_topk_check: false
+dsa_indexer_pipeline: false
+dsa_indexer_pipeline_group: true
+dsa_kd_fused: false
+dsa_kd_teacher_in_bwd: false
+dsa_kd_teacher_bwd_only: true
+dsa_kd_bwd_gate: true
+dsa_q_rowmajor: false
+dsa_q_split: false
+dsa_kd_kl_in_kernel: false
+dsa_kd_lse_ns_own_max: false
+dsa_lane_stats: true
+dsa_zero_dropped: false
+dsa_attention_impl: "kernel"
+dsa_log_stats: false
+dsa_capacity_replay: false
+dsa_stats_deferred: false
+dsa_topk_skip_replay: false
+dsa_replay_cap_frac: 4.0
+dsa_synth_select: false
+dsa_replay_select: ""
+dsa_replay_select_layers: 0
+dsa_replay_select_docs: 0
+dsa_synth_a: 2.2
+dsa_synth_b: 2.0
+dsa_synth_d0: 32.0
 csa_qk_head_chunk_size: 0 # Limits HBM footprint by sequentially evaluating the QK matrix in the CSA Indexer (DeepSeek-V4) across the unsharded local heads dimension natively.
 # float32_weight_sum - whether to use fp32 accumulation for the MoE combine reduction after GMM for numerical stability (weighted sum of expert outputs by routing weights).
 float32_weight_sum: true
