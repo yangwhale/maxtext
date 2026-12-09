@@ -2809,12 +2809,19 @@ class Qwen3_8FlashNext(BaseModel):
           " injection gate in a custom-VJP formulation that keeps the [tokens, hc_count * emb_dim] tensors 2-D and in"
           " the compute dtype (no float32 copies of the residual are saved or re-read in the backward pass)."
   gdn_kernel: Literal["jax", "pallas"] = Field(
+  gdn_kernel: Literal["jax", "pallas", "tokamax"] = Field(
       "jax",
       description=(
-          "Qwen3.8 GDN chunk recurrence implementation: 'jax' (pure-JAX lax.scan over chunks) or 'pallas' (Pallas"
-          " TPU forward kernel with the same masks and float32 math; backward is the VJP of the JAX path). 'pallas'"
-          " covers training/prefill without initial or final recurrent state and falls back to 'jax' otherwise."
+          "Qwen3.8 GDN chunk recurrence implementation: 'jax' (pure-JAX lax.scan over chunks), 'pallas' (Pallas"
+          " TPU forward kernel with the same masks and float32 math; backward is the VJP of the JAX path) or"
+          " 'tokamax' (Tokamax KDA Mosaic forward+backward with the gate broadcast over key channels; packed"
+          " sequences must have padding only at the row tail and at most gdn_kda_max_segments documents per row)."
+          " Non-'jax' kernels cover training/prefill without initial or final recurrent state and fall back to"
+          " 'jax' otherwise."
       ),
+  )
+  gdn_kda_max_segments: int = Field(
+      64, gt=0, description="Static upper bound on packed documents per row for gdn_kernel='tokamax'."
   )
   qsa_indexer_mask: Literal["gather", "reshape"] = Field(
       "gather",

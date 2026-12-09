@@ -737,12 +737,29 @@ def pallas_chunk_gated_delta_rule(
     segment_ids = jnp.broadcast_to(segment_ids, (b, s))
   cfg = (chunk_size, bool(use_qk_l2norm_in_kernel), chunk_inverse, matmul_precision, bool(interpret))
 
-  def _run(q, k, v, g_, b_, seg):
-    return _gdn_pallas_core(q, k, v, g_, b_, seg, cfg)
+  return _gdn_shard_map(
+      lambda q, k, v, g_, b_, seg: _gdn_pallas_core(q, k, v, g_, b_, seg, cfg),
+      query,
+      key,
+      value,
+      g,
+      beta,
+      segment_ids,
+      sharding,
+  )
 
+
+def _gdn_shard_map(core, query, key, value, g, beta, segment_ids, sharding):
+  """Runs `core(q, k, v, g, beta, seg)` per device under `shard_map` on multi-device AUTO meshes.
+
+  The recurrence is independent across batch rows and value heads, so batch (and heads, when they are sharded
+  and both head counts divide the shard count) stay sharded; the sequence axis is gathered.
+  """
+  b, _, h_k, _ = key.shape
+  h = value.shape[2]
   ctx = resolve_auto_mesh_context(sharding, probe=query)
   if not ctx.active:
-    return _run(query, key, value, g, beta, segment_ids)
+    return core(query, key, value, g, beta, segment_ids)
   b_spec = ctx.batch_spec(b)
   head_axes = get_heads_mesh_axes(ctx.sharding)
   n_head_shards = math.prod(ctx.mesh.shape[ax] for ax in head_axes) if head_axes else 1
@@ -751,19 +768,99 @@ def pallas_chunk_gated_delta_rule(
   x_spec, gb_spec = P(b_spec, None, h_spec, None), P(b_spec, None, h_spec)
   if segment_ids is None:
     return jax.shard_map(
-        lambda q, k, v, g_, b_: _run(q, k, v, g_, b_, None),
+        lambda q, k, v, g_, b_: core(q, k, v, g_, b_, None),
         mesh=ctx.shmap_mesh,
         in_specs=(x_spec, x_spec, x_spec, gb_spec, gb_spec),
         out_specs=x_spec,
         check_vma=False,
     )(query, key, value, g, beta)
   return jax.shard_map(
-      _run,
+      core,
       mesh=ctx.shmap_mesh,
       in_specs=(x_spec, x_spec, x_spec, gb_spec, gb_spec, P(b_spec, None)),
       out_specs=x_spec,
       check_vma=False,
   )(query, key, value, g, beta, segment_ids)
+
+
+def tokamax_chunk_gated_delta_rule_m3(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    g: jax.Array,
+    beta: jax.Array,
+    chunk_size: int = 64,
+    use_qk_l2norm_in_kernel: bool = True,
+    segment_ids: jax.Array | None = None,
+    matmul_precision: str = "highest",
+    max_num_segments: int = 64,
+    sharding: Sharding | None = None,
+    implementation: str | None = None,
+) -> jax.Array:
+  """Chunked GDN through the Tokamax Kimi Delta Attention (KDA) Mosaic kernel (forward and backward).
+
+  Tokamax 0.0.17 ships no Gated DeltaNet training op, but GDN is KDA with a per-head scalar decay, so:
+    * the scalar log-decay `g` is broadcast over the key channels (KDA takes a per-channel gate),
+    * query/key are repeated over the GQA group (KDA has no GQA): value head i uses key head i // rep,
+    * inputs go to KDA's head-first [H, B, T, D] layout, scale defaults to d_k ** -0.5 as in the JAX path.
+  Packed sequences differ from `gdn_boundary` semantics: KDA turns canonical segment ids into cu_seqlens, starts a
+  new segment at every id change *including after padding* (an inner padding run splits a document, whereas the
+  JAX path continues it), pads every segment to a multiple of 64 tokens (up to `max_num_segments * 63` extra
+  tokens of work per row) and needs the static `max_num_segments` bound (more documents per row are wrong).
+  `matmul_precision='highest'` feeds float32 q/k/v (as the JAX path); otherwise bfloat16.
+  """
+  if chunk_size != 64:
+    raise NotImplementedError(f"Tokamax KDA Mosaic supports chunk_size=64 only, got {chunk_size}.")
+  from tokamax._src.ops.kda import api as kda_api  # pylint: disable=import-outside-toplevel
+
+  b, s, h_k, _ = key.shape
+  h = value.shape[2]
+  rep = h // h_k
+  out_dtype = value.dtype
+  cdt = jnp.float32 if matmul_precision == "highest" else jnp.bfloat16
+  if implementation is None:
+    mesh = jax.sharding.get_abstract_mesh()
+    on_tpu = m3_kernels.is_tpu_mesh(mesh) if not mesh.empty else jax.default_backend() == "tpu"
+    implementation = "mosaic" if on_tpu else "xla"
+  if implementation == "mosaic" and jax.default_backend() != "tpu":
+    # AOT cross-compilation (or PALLAS_INTERPRET=1 tests) from a CPU host: skip Tokamax's "running on a TPU"
+    # device check, which would otherwise reject the CPU default device (forward and backward ops alike).
+    from absl import flags as absl_flags  # pylint: disable=import-outside-toplevel
+    from tokamax._src import config as tokamax_config  # pylint: disable=import-outside-toplevel
+
+    if not tokamax_config.cross_compile.value:
+      absl_flags.FLAGS.tokamax_cross_compile = True
+  if segment_ids is not None:
+    segment_ids = gdn_boundary.canonicalize_segment_ids(jnp.broadcast_to(segment_ids, (b, s)))
+
+  def _core(q, k, v, g_, b_, seg):
+    if seg is not None:
+      # KDA's backward leaves undefined values (NaN in interpret mode) in the cotangents of padding tokens, which
+      # it drops when repacking documents; route padding cotangents to zero (they are zero in the JAX path).
+      valid = (seg > 0)[:, :, None]
+      keep = lambda x, m: jnp.where(m, x, jax.lax.stop_gradient(x))
+      q, k, v = keep(q, valid[..., None]), keep(k, valid[..., None]), keep(v, valid[..., None])
+      g_, b_ = keep(g_, valid), keep(b_, valid)
+    if rep > 1:
+      q, k = jnp.repeat(q, rep, axis=2), jnp.repeat(k, rep, axis=2)
+    hb = lambda x: jnp.transpose(x, (2, 0, 1, 3)).astype(cdt)
+    hh, bb, tt = v.shape[2], v.shape[0], v.shape[1]
+    gate = jnp.broadcast_to(jnp.transpose(g_.astype(jnp.float32), (2, 0, 1))[..., None], (hh, bb, tt, q.shape[-1]))
+    out, _ = kda_api.kimi_delta_attention(
+        hb(q),
+        hb(k),
+        hb(v),
+        gate,
+        jnp.transpose(b_, (2, 0, 1)).astype(cdt),
+        use_qk_l2norm=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=False,
+        segment_ids=seg,
+        max_num_segments=max_num_segments if seg is not None else None,
+        implementation=implementation,
+    )
+    return jnp.transpose(out, (1, 2, 0, 3)).astype(out_dtype)
+
+  return _gdn_shard_map(_core, query, key, value, g, beta, segment_ids, sharding)
 
 
 def jax_recurrent_gated_delta_rule(
@@ -865,12 +962,13 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       chunk_inverse: str = "block_doubling",
       matmul_precision: str = "highest",
       kernel: str = "jax",
+      kda_max_segments: int = 64,
       rngs: nnx.Rngs,
   ):
     sharding_obj = sharding or DefaultSharding()
-    if kernel not in ("jax", "pallas"):
-      raise ValueError(f"Expected kernel in ('jax', 'pallas'), got {kernel!r}.")
-    self.kernel, self.sharding = kernel, sharding_obj
+    if kernel not in ("jax", "pallas", "tokamax"):
+      raise ValueError(f"Expected kernel in ('jax', 'pallas', 'tokamax'), got {kernel!r}.")
+    self.kernel, self.sharding, self.kda_max_segments = kernel, sharding_obj, kda_max_segments
     if matmul_precision not in _GDN_PRECISIONS:
       raise ValueError(f"Expected matmul_precision in {tuple(_GDN_PRECISIONS)}, got {matmul_precision!r}.")
     self.matmul_precision = matmul_precision
@@ -981,6 +1079,21 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           chunk_inverse=self.chunk_inverse,
           segment_ids=segment_ids,
           matmul_precision=self.matmul_precision,
+          sharding=self.sharding,
+      )
+      last_state = None
+    elif self.kernel == "tokamax" and initial_state is None and not output_final_state and init_seg is None:
+      core_attn_out = tokamax_chunk_gated_delta_rule_m3(
+          query,
+          key,
+          value,
+          g=g,
+          beta=beta,
+          chunk_size=self.chunk_size,
+          use_qk_l2norm_in_kernel=True,
+          segment_ids=segment_ids,
+          matmul_precision=self.matmul_precision,
+          max_num_segments=self.kda_max_segments,
           sharding=self.sharding,
       )
       last_state = None
@@ -2457,6 +2570,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           chunk_inverse=str(c.gdn_chunk_inverse),
           matmul_precision=str(getattr(c, "gdn_matmul_precision", "highest")),
           kernel=str(getattr(c, "gdn_kernel", "jax")),
+          kda_max_segments=int(getattr(c, "gdn_kda_max_segments", 64)),
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(
