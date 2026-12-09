@@ -2336,6 +2336,7 @@ def apply_scanned_cycles(
     remat: bool = False,
     remat_policy: Any = None,
     peel_ple_cycle: bool = False,
+    scan_unroll: int = 1,
 ) -> Any:
   """Executes scan over stacked cycle weights with per-sublayer checkpoint barriers.
 
@@ -2475,7 +2476,7 @@ def apply_scanned_cycles(
   # Retain the trip-count-1 while loop as a memory barrier when `num_cycles == 1` so XLA does not
   # inline the single cycle and overlap activation temporaries across the remat boundary.
   with m3_core_remat.trip_count_one_scan_barrier(n_scan == 1):
-    res = jax.lax.scan(scan_fn, hidden_states, (scan_params, scan_rests, cyc_ids))
+    res = jax.lax.scan(scan_fn, hidden_states, (scan_params, scan_rests, cyc_ids), unroll=max(1, int(scan_unroll)))
   if return_aux:
     auxs = [jax.tree.map(lambda x, c=c: x[c], res[1][k]) for c in range(n_scan) for k in range(4)]
     return res[0], (list(first_aux) + auxs) if peel else auxs
@@ -2785,6 +2786,7 @@ class Qwen3_8Decoder(nnx.Module):
     self.token_embedder = nnx.Embed(self.vocab_size, self.emb_dim, dtype=dt, param_dtype=wdt, rngs=rngs)
     self.ple_layer_id = int(c.ple_layer_id) if bool(c.use_ple_layer) else None
     self.peel_ple_cycle = bool(getattr(c, "ple_peel_first_cycle", False))
+    self.scan_cycle_unroll = int(getattr(c, "scan_cycle_unroll", 1))
     if self.scan_layers:
       if int(config.inhomogeneous_layer_cycle_interval) != 4:
         raise ValueError(
@@ -2847,6 +2849,7 @@ class Qwen3_8Decoder(nnx.Module):
           remat=self.remat,
           remat_policy=eff_policy,
           peel_ple_cycle=self.peel_ple_cycle,
+          scan_unroll=self.scan_cycle_unroll,
       )
       h, aux_list = res if return_aux else (res, [])
     else:

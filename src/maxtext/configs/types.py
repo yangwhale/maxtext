@@ -2862,6 +2862,13 @@ class Qwen3_8FlashNext(BaseModel):
           " materializing full-vocabulary MTP logits."
       ),
   )
+  scan_cycle_unroll: int = Field(
+      1,
+      description=(
+          "Scanned Qwen3.8 decoder: unroll factor of the scan over 4-layer cycles (lax.scan unroll). With 2, one"
+          " loop body holds two cycles, so collectives issued at the end of one cycle can overlap the next."
+      ),
+  )
   ple_peel_first_cycle: bool = Field(
       False,
       description=(
