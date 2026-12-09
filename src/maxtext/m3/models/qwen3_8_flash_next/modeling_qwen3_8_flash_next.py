@@ -664,25 +664,9 @@ def _gdn_head_features(beta: jax.Array, gc: jax.Array, chunk_size: int) -> tuple
   return jnp.stack([beta, gc], axis=-1), gc.reshape(b, h, total_s // chunk_size, 1, chunk_size)
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(7,))
-def _gdn_pallas_kernel_core(query, key, value, beta, gc, bfeat, brow, cfg):
-  return _gdn_pallas_kernel_core_fwd(query, key, value, beta, gc, bfeat, brow, cfg)[0]
-
-
-def _gdn_pallas_kernel_core_fwd(query, key, value, beta, gc, bfeat, brow, cfg):
-  chunk_size, precision, out_dtype, interpret = cfg
-  hfeat, hrow = _gdn_head_features(beta, gc, chunk_size)
-  out = gdn_pallas.gdn_chunk_fwd(
-      query, key, value, hfeat, hrow, bfeat, brow,
-      chunk_size=chunk_size, precision=_GDN_PRECISIONS[precision], out_dtype=out_dtype, interpret=interpret,
-  )
-  return out, (query, key, value, beta, gc, bfeat, brow)
-
-
-def _gdn_pallas_kernel_core_bwd(cfg, res, d_out):
-  """Pallas backward: re-runs the forward kernel to get every chunk's entry state, then the reverse sweep."""
-  chunk_size, precision, out_dtype, interpret = cfg
-  query, key, value, beta, gc, bfeat, brow = res
+def _gdn_pallas_kernel_bwd(operands, d_out, chunk_size, precision, out_dtype, interpret):
+  """Pallas backward of the kernel operands: forward kernel for every chunk's entry state, then the reverse sweep."""
+  query, key, value, beta, gc, bfeat, brow = operands
   hfeat, hrow = _gdn_head_features(beta, gc, chunk_size)
   prec = _GDN_PRECISIONS[precision]
   _, states = gdn_pallas.gdn_chunk_fwd(
@@ -693,23 +677,53 @@ def _gdn_pallas_kernel_core_bwd(cfg, res, d_out):
       query, key, value, hfeat, hrow, bfeat, brow, states, d_out,
       chunk_size=chunk_size, precision=prec, interpret=interpret,
   )
-  b, h_k, s, d_k = key.shape
-  rep = value.shape[1] // h_k
-  if rep > 1:
-    dq = dq.reshape(b, h_k, rep, s, d_k).sum(axis=2)
-    dk = dk.reshape(b, h_k, rep, s, d_k).sum(axis=2)
-  return dq, dk, dv, dbeta[..., 0], dgc[..., 0], jnp.zeros_like(bfeat), jnp.zeros_like(brow)
+  return dq, dk, dv, dbeta[..., 0], dgc[..., 0]
 
 
-_gdn_pallas_kernel_core.defvjp(_gdn_pallas_kernel_core_fwd, _gdn_pallas_kernel_core_bwd)
-
-
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6,))
 def _gdn_pallas_full(query, key, value, g, beta, segment_ids, cfg):
-  """Pallas forward and backward: JAX preprocessing (differentiated by JAX) around the kernel custom_vjp."""
+  """Pallas forward and backward kernels.
+
+  Only the raw layer inputs are kept as residuals (as for the JAX-VJP variant); the backward re-runs the cheap
+  JAX preprocessing (l2norm, scaling, masks, segment-local cumsum) under `jax.vjp` to map the kernel-operand
+  cotangents back to the inputs.
+  """
+  return _gdn_pallas_full_fwd(query, key, value, g, beta, segment_ids, cfg)[0]
+
+
+def _gdn_pallas_full_fwd(query, key, value, g, beta, segment_ids, cfg):
   chunk_size, use_l2, _, precision, interpret = cfg
   operands, s = _gdn_kernel_inputs(query, key, value, g, beta, chunk_size, use_l2, segment_ids)
-  out = _gdn_pallas_kernel_core(*operands, (chunk_size, precision, value.dtype, interpret))
-  return jnp.swapaxes(out[:, :, :s, :], 1, 2)
+  q_, k_, v_, beta_, gc_, bfeat, brow = operands
+  hfeat, hrow = _gdn_head_features(beta_, gc_, chunk_size)
+  out = gdn_pallas.gdn_chunk_fwd(
+      q_, k_, v_, hfeat, hrow, bfeat, brow,
+      chunk_size=chunk_size, precision=_GDN_PRECISIONS[precision], out_dtype=value.dtype, interpret=interpret,
+  )
+  return jnp.swapaxes(out[:, :, :s, :], 1, 2), (query, key, value, g, beta, segment_ids)
+
+
+def _gdn_pallas_full_bwd(cfg, res, d_out):
+  chunk_size, use_l2, _, precision, interpret = cfg
+  query, key, value, g, beta, segment_ids = res
+
+  def _prep(q, k, v, g_, b_):
+    operands, _ = _gdn_kernel_inputs(q, k, v, g_, b_, chunk_size, use_l2, segment_ids)
+    return operands[:5], operands[5:]
+
+  diff_ops, prep_vjp, (bfeat, brow) = jax.vjp(_prep, query, key, value, g, beta, has_aux=True)
+  s = query.shape[1]
+  total_s = diff_ops[0].shape[2]
+  d_core = jnp.swapaxes(d_out, 1, 2)
+  if total_s > s:
+    d_core = jnp.pad(d_core, ((0, 0), (0, 0), (0, total_s - s), (0, 0)))
+  d_ops = _gdn_pallas_kernel_bwd((*diff_ops, bfeat, brow), d_core, chunk_size, precision, value.dtype, interpret)
+  grads = prep_vjp(tuple(d.astype(o.dtype) for d, o in zip(d_ops, diff_ops)))
+  seg_ct = None if segment_ids is None else np.zeros(segment_ids.shape, dtype=jax.dtypes.float0)
+  return (*grads, seg_ct)
+
+
+_gdn_pallas_full.defvjp(_gdn_pallas_full_fwd, _gdn_pallas_full_bwd)
 
 
 @functools.partial(jax.custom_vjp, nondiff_argnums=(6,))
