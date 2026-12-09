@@ -18,6 +18,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
+from maxtext.m3.models.qwen3_8_flash_next import gdn_pallas
 from maxtext.m3.models.qwen3_8_flash_next import modeling_qwen3_8_flash_next as m
 import numpy as np
 
@@ -50,6 +51,19 @@ class GdnPallasTest(parameterized.TestCase):
 
   @parameterized.product(seq=(192, 150), packed=(False, True), pallas_backward=(True, False))
   def test_matches_jax_reference(self, seq, packed, pallas_backward):
+    self._check(seq, packed, pallas_backward)
+
+  @parameterized.product(packed=(False, True))
+  def test_hbm_state_backward(self, packed):
+    # Forces the backward variant that streams chunk states through HBM instead of the VMEM stash.
+    budget = gdn_pallas.FUSED_BWD_STATE_VMEM_BYTES
+    gdn_pallas.FUSED_BWD_STATE_VMEM_BYTES = 0
+    try:
+      self._check(192, packed, True)
+    finally:
+      gdn_pallas.FUSED_BWD_STATE_VMEM_BYTES = budget
+
+  def _check(self, seq, packed, pallas_backward):
     b, h_k, h, d = 2, 2, 4, 128
     q, k, v, g, beta = _inputs(seq, b, seq, h_k, h, d)
     seg = _segments(seq) if packed else None

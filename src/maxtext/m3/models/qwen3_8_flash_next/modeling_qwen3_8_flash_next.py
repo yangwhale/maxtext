@@ -669,6 +669,13 @@ def _gdn_pallas_kernel_bwd(operands, d_out, chunk_size, precision, out_dtype, in
   query, key, value, beta, gc, bfeat, brow = operands
   hfeat, hrow = _gdn_head_features(beta, gc, chunk_size)
   prec = _GDN_PRECISIONS[precision]
+  b, h_k, total_s, d_k = key.shape
+  if gdn_pallas.fused_bwd_fits(total_s, chunk_size, value.shape[1] // h_k, d_k, value.shape[-1]):
+    dq, dk, dv, dbeta, dgc = gdn_pallas.gdn_chunk_bwd_fused(
+        query, key, value, hfeat, hrow, bfeat, brow, d_out,
+        chunk_size=chunk_size, precision=prec, interpret=interpret,
+    )
+    return dq, dk, dv, dbeta[..., 0], dgc[..., 0]
   _, states = gdn_pallas.gdn_chunk_fwd(
       query, key, value, hfeat, hrow, bfeat, brow,
       chunk_size=chunk_size, precision=prec, out_dtype=out_dtype, interpret=interpret, emit_states=True,

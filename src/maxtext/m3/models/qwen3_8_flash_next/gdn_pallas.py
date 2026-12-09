@@ -117,8 +117,14 @@ class _HeadFwd:
     self.p = ch.qk * self.decay
     self.e = jnp.where(ch.m_out > 0.5, jnp.exp(jnp.where(ch.m_out > 0.5, gl - gc, -1e30)), 0.0)
     self.decay_last = jnp.exp(gl) * ch.m_keep
-    self.out = _dot(ch.q * self.g_fwd, state, precision) + _dot(self.p, self.v_new, precision)
-    self.next_state = state * self.decay_last + _dot(ch.k * self.e, self.v_new, precision, trans_a=True)
+    self._ch, self._state, self._precision = ch, state, precision
+
+  def out(self):
+    return _dot(self._ch.q * self.g_fwd, self._state, self._precision) + _dot(self.p, self.v_new, self._precision)
+
+  def next_state(self):
+    k_state = self._ch.k * self.e
+    return self._state * self.decay_last + _dot(k_state, self.v_new, self._precision, trans_a=True)
 
 
 def _gdn_fwd_kernel(
@@ -152,8 +158,8 @@ def _gdn_fwd_kernel(
     if emit_states:
       states_out_ref[r] = state
     hd = _HeadFwd(ch, v_ref[r].astype(jnp.float32), hcol_ref[r], hrow_ref[r], state, precision)
-    o_ref[r] = jnp.where(ch.is_valid, hd.out, 0.0).astype(o_ref.dtype)
-    state_ref[r] = hd.next_state
+    o_ref[r] = jnp.where(ch.is_valid, hd.out(), 0.0).astype(o_ref.dtype)
+    state_ref[r] = hd.next_state()
 
 
 @functools.partial(jax.jit, static_argnames=("chunk_size", "precision", "out_dtype", "interpret", "emit_states"))
@@ -245,21 +251,106 @@ def _gdn_bwd_kernel(
     precision,
     scale: float,
 ):
-  """One chunk of the reverse sweep: recomputes the chunk forward from its entry state, then backpropagates.
-
-  `ds_ref[r]` carries dL/dS of value head r for the state leaving the current chunk (zero after the last chunk).
-  Gradients are with respect to the kernel operands (q, k, v, beta, segment-local cumsum g), i.e. they include
-  the in-kernel scaling and padding masks; dq/dk are accumulated over the GQA group. The JAX preprocessing around the kernel is differentiated
-  by JAX.
-  """
-  c = chunk_size
-  dot = functools.partial(_dot, precision=precision)
-  hp = jax.lax.Precision.HIGHEST
+  """One chunk of the reverse sweep, with chunk entry states read from HBM (`s_ref`)."""
 
   @pl.when(pl.program_id(2) == 0)
   def _():
     ds_ref[...] = jnp.zeros_like(ds_ref)
 
+  _bwd_chunk(
+      q_ref, k_ref, v_ref, hcol_ref, hrow_ref, bcol_ref, brow_ref, lambda r: s_ref[r], do_ref,
+      dq_ref, dk_ref, dv_ref, dbeta_ref, dgc_ref, ds_ref,
+      chunk_size=chunk_size, rep=rep, precision=precision, scale=scale,
+  )
+
+
+def _gdn_bwd_fused_kernel(
+    q_ref,
+    k_ref,
+    v_ref,
+    hcol_ref,
+    hrow_ref,
+    bcol_ref,
+    brow_ref,
+    do_ref,
+    dq_ref,
+    dk_ref,
+    dv_ref,
+    dbeta_ref,
+    dgc_ref,
+    ds_ref,
+    st_ref,
+    states_ref,
+    *,
+    chunk_size: int,
+    rep: int,
+    precision,
+    scale: float,
+    n: int,
+):
+  """Backward with the chunk entry states kept in VMEM: grid steps [0, n) re-run the forward state recurrence
+  and store every chunk's entry state in `states_ref`; steps [n, 2n) are the reverse sweep."""
+  i = pl.program_id(2)
+
+  @pl.when(i == 0)
+  def _():
+    st_ref[...] = jnp.zeros_like(st_ref)
+
+  @pl.when(i < n)
+  def _():
+    ch = _Chunk(q_ref, k_ref, bcol_ref, brow_ref, chunk_size, precision, scale)
+    for r in range(rep):
+      state = st_ref[r]
+      states_ref[i, r] = state
+      hd = _HeadFwd(ch, v_ref[r].astype(jnp.float32), hcol_ref[r], hrow_ref[r], state, precision)
+      st_ref[r] = hd.next_state()
+
+  @pl.when(i == n)
+  def _():
+    ds_ref[...] = jnp.zeros_like(ds_ref)
+
+  @pl.when(i >= n)
+  def _():
+    j = 2 * n - 1 - i
+    _bwd_chunk(
+        q_ref, k_ref, v_ref, hcol_ref, hrow_ref, bcol_ref, brow_ref, lambda r: states_ref[j, r], do_ref,
+        dq_ref, dk_ref, dv_ref, dbeta_ref, dgc_ref, ds_ref,
+        chunk_size=chunk_size, rep=rep, precision=precision, scale=scale,
+    )
+
+
+def _bwd_chunk(
+    q_ref,
+    k_ref,
+    v_ref,
+    hcol_ref,
+    hrow_ref,
+    bcol_ref,
+    brow_ref,
+    state_of,
+    do_ref,
+    dq_ref,
+    dk_ref,
+    dv_ref,
+    dbeta_ref,
+    dgc_ref,
+    ds_ref,
+    *,
+    chunk_size: int,
+    rep: int,
+    precision,
+    scale: float,
+):
+  """Recomputes one chunk's forward from its entry state (`state_of(r)`) and backpropagates through it.
+
+  `ds_ref[r]` carries dL/dS of value head r for the state leaving the current chunk (zero after the last chunk)
+  and is updated to the state entering it. Gradients are with respect to the kernel operands (q, k, v, beta,
+  segment-local cumsum g), i.e. they include the in-kernel scaling and padding masks; dq/dk are accumulated over
+  the GQA group. The JAX preprocessing around the kernel is differentiated by JAX.
+  """
+  c = chunk_size
+  dot = functools.partial(_dot, precision=precision)
+  hp = jax.lax.Precision.HIGHEST
   ch = _Chunk(q_ref, k_ref, bcol_ref, brow_ref, chunk_size, precision, scale)
   q, k = ch.q, ch.k
   ones = jnp.ones((c, 128), jnp.float32)
@@ -267,7 +358,7 @@ def _gdn_bwd_kernel(
   d_q = jnp.zeros_like(q)
   d_k = jnp.zeros_like(k)
   for r in range(rep):
-    state = s_ref[r]
+    state = state_of(r)
     ds_next = ds_ref[r]
     hd = _HeadFwd(ch, v_ref[r].astype(jnp.float32), hcol_ref[r], hrow_ref[r], state, precision)
     d_out = jnp.where(ch.is_valid, do_ref[r].astype(jnp.float32), 0.0)
@@ -375,3 +466,78 @@ def gdn_chunk_bwd(
       interpret=interpret,
       name="gdn_chunk_bwd",
   )(query, key, value, hfeat, hrow, bfeat, brow, states, d_out)
+
+
+# VMEM budget for the fused backward's per-chunk state stash (v7x has 64 MiB of VMEM per TensorCore).
+FUSED_BWD_STATE_VMEM_BYTES = 32 * 1024 * 1024
+
+
+def fused_bwd_fits(seq_len: int, chunk_size: int, rep: int, d_k: int, d_v: int) -> bool:
+  return (seq_len // chunk_size) * rep * d_k * d_v * 4 <= FUSED_BWD_STATE_VMEM_BYTES
+
+
+@functools.partial(jax.jit, static_argnames=("chunk_size", "precision", "interpret"))
+def gdn_chunk_bwd_fused(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    hfeat: jax.Array,
+    hrow: jax.Array,
+    bfeat: jax.Array,
+    brow: jax.Array,
+    d_out: jax.Array,
+    *,
+    chunk_size: int,
+    precision=jax.lax.Precision.HIGHEST,
+    interpret: bool = False,
+) -> tuple[jax.Array, ...]:
+  """Same as `gdn_chunk_bwd`, but re-runs the forward state recurrence inside the kernel and stashes the chunk
+  entry states in VMEM (n * rep * d_k * d_v float32), so no state tensor goes through HBM."""
+  b, h_k, s, d_k = key.shape
+  h, d_v = value.shape[1], value.shape[-1]
+  rep = h // h_k
+  c = chunk_size
+  n = s // c
+  sq = pl.squeezed
+  fc = lambda i: jnp.where(i < n, i, 2 * n - 1 - i)  # chunk read by step i (forward phase, then reverse)
+  rc = lambda i: jnp.where(i < n, n - 1, 2 * n - 1 - i)  # chunk of q / dO / outputs (parked during phase 1)
+  kernel = functools.partial(_gdn_bwd_fused_kernel, chunk_size=c, rep=rep, precision=precision, scale=_q_scale(d_k), n=n)
+  kv_in = pl.BlockSpec((sq, sq, c, d_k), lambda bi, hi, i: (bi, hi, fc(i), 0))
+  q_in = pl.BlockSpec((sq, sq, c, d_k), lambda bi, hi, i: (bi, hi, rc(i), 0))
+  grp_in = lambda d: pl.BlockSpec((sq, rep, c, d), lambda bi, hi, i: (bi, hi, fc(i), 0))
+  kv_out = pl.BlockSpec((sq, sq, c, d_k), lambda bi, hi, i: (bi, hi, rc(i), 0))
+  grp_out = lambda d: pl.BlockSpec((sq, rep, c, d), lambda bi, hi, i: (bi, hi, rc(i), 0))
+  stash = n * rep * d_k * d_v * 4
+  return pl.pallas_call(
+      kernel,
+      grid=(b, h_k, 2 * n),
+      in_specs=[
+          q_in,
+          kv_in,
+          grp_in(d_v),
+          grp_in(NUM_HFEAT),
+          pl.BlockSpec((sq, rep, sq, 1, c), lambda bi, hi, i: (bi, hi, fc(i), 0, 0)),
+          pl.BlockSpec((sq, c, NUM_BFEAT), lambda bi, hi, i: (bi, fc(i), 0)),
+          pl.BlockSpec((sq, sq, 1, c), lambda bi, hi, i: (bi, fc(i), 0, 0)),
+          grp_out(d_v),
+      ],
+      out_specs=[kv_out, kv_out, grp_out(d_v), grp_out(1), grp_out(1)],
+      out_shape=[
+          jax.ShapeDtypeStruct((b, h_k, s, d_k), query.dtype),
+          jax.ShapeDtypeStruct((b, h_k, s, d_k), key.dtype),
+          jax.ShapeDtypeStruct((b, h, s, d_v), value.dtype),
+          jax.ShapeDtypeStruct((b, h, s, 1), jnp.float32),
+          jax.ShapeDtypeStruct((b, h, s, 1), jnp.float32),
+      ],
+      scratch_shapes=[
+          pltpu.VMEM((rep, d_k, d_v), jnp.float32),
+          pltpu.VMEM((rep, d_k, d_v), jnp.float32),
+          pltpu.VMEM((n, rep, d_k, d_v), jnp.float32),
+      ],
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("parallel", "parallel", "arbitrary"),
+          vmem_limit_bytes=stash + 24 * 1024 * 1024,
+      ),
+      interpret=interpret,
+      name="gdn_chunk_bwd_fused",
+  )(query, key, value, hfeat, hrow, bfeat, brow, d_out)
