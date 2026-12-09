@@ -2840,6 +2840,13 @@ class Qwen3_8FlashNext(BaseModel):
           " inside, so their gradient is reduce-scattered instead of all-reduced from a replicated copy."
       ),
   )
+  moe_fsdp_on_experts: bool = Field(
+      False,
+      description=(
+          "Qwen3.8: FSDP-shard routed-expert weights along the expert axis instead of the hidden axis, so the"
+          " all-gathered weights come out in the layout the grouped matmul consumes."
+      ),
+  )
   moe_gate_up_3d: bool = Field(
       False,
       description=(

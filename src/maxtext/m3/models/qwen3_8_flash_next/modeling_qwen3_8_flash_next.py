@@ -1332,6 +1332,7 @@ class Qwen3_8Experts(nnx.Module):
       *,
       executor: m3_moe.MoEExecutor | None = None,
       gate_up_3d: bool = False,
+      fsdp_on_experts: bool = False,
       rngs: nnx.Rngs,
   ):
     self.num_experts = num_experts
@@ -1363,8 +1364,15 @@ class Qwen3_8Experts(nnx.Module):
     gu_shape = (num_experts, emb_dim, 2 * moe_mlp_dim) if gate_up_3d else (num_experts, emb_dim, 2, moe_mlp_dim)
     dn_shape = (num_experts, moe_mlp_dim, emb_dim)
     gu_axes = ("experts", "expert_embed", None) if gate_up_3d else ("experts", "expert_embed", None, "expert_mlp")
+    dn_axes = ("experts", "expert_mlp", "expert_embed")
+    if fsdp_on_experts:
+      # FSDP-shard the expert axis (logical "embed": fsdp x fsdp_transpose x context x expert) instead of the
+      # hidden axis. The shard of the hidden axis (2560 / 128 = 20 rows) is not tile aligned, so XLA lays the
+      # shard out with that axis major and every all-gather result needs a full relayout copy before the matmul.
+      gu_axes = ("embed", None, None) if gate_up_3d else ("embed", None, None, "expert_mlp")
+      dn_axes = ("embed", "expert_mlp", None)
     gu_meta = param_metadata(sharding_obj, "gate_up_proj", gu_axes) if use_meta else {}
-    dn_meta = param_metadata(sharding_obj, "down_proj", ("experts", "expert_mlp", "expert_embed")) if use_meta else {}
+    dn_meta = param_metadata(sharding_obj, "down_proj", dn_axes) if use_meta else {}
     gu_init = (
         nnx.initializers.lecun_normal(in_axis=1, out_axis=2, batch_axis=(0,))
         if gate_up_3d
@@ -1519,6 +1527,7 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
       shared_expert_intermediate_size: int,
       executor: m3_moe.MoEExecutor | None = None,
       gate_up_3d: bool = False,
+      fsdp_on_experts: bool = False,
       rngs: nnx.Rngs,
   ):
     if shared_expert_intermediate_size <= 0:
@@ -1551,6 +1560,7 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
         sharding=sharding,
         executor=executor,
         gate_up_3d=gate_up_3d,
+        fsdp_on_experts=fsdp_on_experts,
         rngs=rngs,
     )
     self.shared_expert = Qwen3_8MLP(
@@ -2158,6 +2168,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
         weight_dtype=wdt,
         executor=moe_executor,
         gate_up_3d=bool(getattr(c, "moe_gate_up_3d", False)),
+        fsdp_on_experts=bool(getattr(c, "moe_fsdp_on_experts", False)),
     )
     self.ple = build_ple_layer(c, layer_idx, sharding=sharding_obj, rngs=rngs) if include_ple else None
 
