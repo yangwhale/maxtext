@@ -2820,6 +2820,12 @@ class Qwen3_8FlashNext(BaseModel):
           " 'jax' otherwise."
       ),
   )
+  gdn_pallas_backward: bool = Field(
+      True,
+      description=(
+          "gdn_kernel='pallas': use the Pallas backward kernel (True) or the VJP of the pure-JAX path (False)."
+      ),
+  )
   gdn_kda_max_segments: int = Field(
       64, gt=0, description="Static upper bound on packed documents per row for gdn_kernel='tokamax'."
   )

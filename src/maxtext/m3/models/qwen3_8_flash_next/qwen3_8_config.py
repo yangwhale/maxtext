@@ -68,6 +68,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   gdn_kernel: Literal["jax", "pallas"] = Field("jax")
   gdn_kernel: Literal["jax", "pallas", "tokamax"] = Field("jax")
   gdn_kda_max_segments: int = Field(64, gt=0)
+  gdn_pallas_backward: bool = Field(True)
 
   # RoPE & interleaved M-RoPE
   rope_theta: float = Field(10_000_000.0, gt=0.0)
@@ -203,6 +204,7 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
       "hc_fused": "hc_fused",
       "gdn_kernel": "gdn_kernel",
       "gdn_kda_max_segments": "gdn_kda_max_segments",
+      "gdn_pallas_backward": "gdn_pallas_backward",
       "rope_max_timescale": "rope_theta",
       "partial_rotary_factor": "partial_rotary_factor",
       "mrope_section": "mrope_section",
