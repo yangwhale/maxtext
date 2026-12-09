@@ -2813,7 +2813,7 @@ class Qwen3_8FlashNext(BaseModel):
       "jax",
       description=(
           "Qwen3.8 GDN chunk recurrence implementation: 'jax' (pure-JAX lax.scan over chunks), 'pallas' (Pallas"
-          " TPU forward kernel with the same masks and float32 math; backward is the VJP of the JAX path) or"
+          " TPU forward and backward kernels with the same masks and float32 math; see gdn_pallas_backward) or"
           " 'tokamax' (Tokamax KDA Mosaic forward+backward with the gate broadcast over key channels; packed"
           " sequences must have padding only at the row tail and at most gdn_kda_max_segments documents per row)."
           " Non-'jax' kernels cover training/prefill without initial or final recurrent state and fall back to"
