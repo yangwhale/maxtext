@@ -1633,17 +1633,25 @@ def compute_ple_buffers(
   return multipliers, moduli, table_offsets, padded_vocab_size
 
 
-def _shift_right_ignore_eos(token_history: jax.Array, shift: int, eos_token_id: int) -> jax.Array:
-  """Shifts tokens right by shift positions, resetting context on EOS."""
+def _shift_right_ignore_eos(
+    token_history: jax.Array, shift: int, eos_token_id: int, packed_start: jax.Array | None = None
+) -> jax.Array:
+  """Shifts tokens right by shift positions, resetting context on EOS and, if given, at packed-segment starts.
+
+  `packed_start` (b, s) is the history position where the current packed segment starts (HF `seq_idx`).
+  """
   if shift == 0:
     return token_history
   b, s = token_history.shape
   pos = jnp.arange(s, dtype=jnp.int32)
   eos_pos = jnp.where(token_history == eos_token_id, pos[None, :], -1)
   prev_eos = jnp.concatenate([jnp.full((b, 1), -1, dtype=jnp.int32), jax.lax.cummax(eos_pos, axis=1)[:, :-1]], axis=1)
+  segment_start = prev_eos + 1
+  if packed_start is not None:
+    segment_start = jnp.maximum(segment_start, packed_start)
   src = pos - shift
   shifted = jnp.take_along_axis(token_history, jnp.maximum(src, 0)[None, :], axis=1)
-  valid = (pos[None, :] - (prev_eos + 1) >= shift) & (src[None, :] >= 0)
+  valid = (pos[None, :] - segment_start >= shift) & (src[None, :] >= 0)
   return jnp.where(valid, shifted, jnp.full_like(shifted, eos_token_id))
 
 
@@ -1771,15 +1779,28 @@ class Qwen3_8NGramEmbedding(nnx.Module):
     """Returns SplitMix64 multiplier bytes as a uint32 JAX array."""
     return jnp.array(self._mult_bytes_tuple, dtype=jnp.uint32)
 
-  def compute_ngram_ids(self, input_ids: jax.Array) -> jax.Array:
-    """Computes exact 64-bit n-gram hash IDs for each token position."""
+  def compute_ngram_ids(self, input_ids: jax.Array, segment_ids: jax.Array | None = None) -> jax.Array:
+    """Computes exact 64-bit n-gram hash IDs for each token position.
+
+    With `segment_ids` (packed sequences), the n-gram context also resets where a new segment starts, as HF
+    does with `seq_idx`; without them only EOS resets it.
+    """
     b = input_ids.shape[0]
     mult_bytes = self.mult_bytes
     head_vocab_sizes_arr = self.head_vocab_sizes_arr
     head_offsets_arr = self.head_offsets_arr
     context = jnp.full((b, self.ngram_size - 1), self.eos_token_id, dtype=input_ids.dtype)
     history = jnp.concatenate([context, input_ids], axis=-1)
-    shifted_tokens = [_shift_right_ignore_eos(history, sh, self.eos_token_id) for sh in range(self.ngram_size)]
+    packed_start = None
+    if segment_ids is not None:
+      ctx = self.ngram_size - 1
+      seg = jnp.broadcast_to(segment_ids, input_ids.shape)
+      is_start = jnp.concatenate([jnp.zeros((b, ctx + 1), dtype=jnp.bool_), seg[:, 1:] != seg[:, :-1]], axis=1)
+      hist_pos = jnp.arange(history.shape[1], dtype=jnp.int32)
+      packed_start = jax.lax.cummax(jnp.where(is_start, hist_pos[None, :], 0), axis=1)
+    shifted_tokens = [
+        _shift_right_ignore_eos(history, sh, self.eos_token_id, packed_start) for sh in range(self.ngram_size)
+    ]
     shifted_bytes = [_mul_u64_bytes(shifted_tokens[p], mult_bytes[p]) for p in range(self.ngram_size)]
 
     blocks = []
@@ -1800,8 +1821,8 @@ class Qwen3_8NGramEmbedding(nnx.Module):
 
     return jnp.concatenate(blocks, axis=-1)[:, self.ngram_size - 1 :, :]
 
-  def __call__(self, input_ids: jax.Array) -> jax.Array:
-    ngram_ids = self.compute_ngram_ids(input_ids)
+  def __call__(self, input_ids: jax.Array, segment_ids: jax.Array | None = None) -> jax.Array:
+    ngram_ids = self.compute_ngram_ids(input_ids, segment_ids)
     mesh = jax.sharding.get_abstract_mesh()
     if not mesh.empty and mesh.size > 1:
       ngram_ids = jax.lax.with_sharding_constraint(ngram_ids, jax.sharding.PartitionSpec())
@@ -1912,7 +1933,7 @@ class Qwen3_8PLELayer(nnx.Module):
     b, s = hidden_states.shape[:2]
     hidden_flat = hidden_states.reshape(b, s, self.hc_hidden_size) if is_4d else hidden_states
 
-    embeds = self.ple_embedding(input_ids)
+    embeds = self.ple_embedding(input_ids, segment_ids)
     key_normed = self.norm_key(self.key_proj(embeds)).reshape(b, s, self.hc_count, self.emb_dim)
     value = self.value_proj(embeds)
     query_normed = self.norm_query(hidden_flat).reshape(b, s, self.hc_count, self.emb_dim)
