@@ -2904,9 +2904,14 @@ class Qwen3_8FlashNextModel(nnx.Module):
       return_aux: bool = False,
       return_mtp: bool = False,
       next_tokens: jax.Array | None = None,
+      return_mtp_hidden: bool = False,
       **kwargs: Any,
   ) -> Any:
-    """Forward pass computing language model logits and optional aux outputs."""
+    """Forward pass computing language model logits and optional aux outputs.
+
+    With `return_mtp` and `return_mtp_hidden`, the MTP head is not applied: the MTP hidden states take the place
+    of the MTP logits (in `aux["mtp_hidden"]` with `return_aux`), so a vocab-tiled loss can apply `lm_head` itself.
+    """
     del enable_dropout, kwargs
     # Tiled CE needs post-mixer hidden states; the dense head is applied by the caller.
     if return_mtp:
@@ -2936,6 +2941,12 @@ class Qwen3_8FlashNextModel(nnx.Module):
           return_aux=return_aux,
       )
       mtp_h, mtp_aux = mtp_out if return_aux else (mtp_out, None)
+      if return_mtp_hidden:
+        if not return_hidden_states:
+          raise ValueError("return_mtp_hidden=True requires return_hidden_states=True.")
+        if return_aux:
+          return ({"layer_aux": aux_list, "mtp_aux": mtp_aux, "mtp_logits": None, "mtp_hidden": mtp_h}, h_mixed)
+        return (mtp_h, h_mixed)
       mtp_logits = shard_batch(self.lm_head(mtp_h), self.sharding)
       if return_aux:
         aux_dict = {"layer_aux": aux_list, "mtp_aux": mtp_aux, "mtp_logits": mtp_logits}

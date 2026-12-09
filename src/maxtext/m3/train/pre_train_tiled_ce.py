@@ -102,9 +102,27 @@ def tiled_cross_entropy(
 
   run_mtp = use_mtp and (_nnx_model(model).mtp is not None)
   need_aux = router_aux_coeff > 0.0
-  hidden_states, aux, mtp_logits = _single_forward(
-      model, input_tokens, positions, segment_ids, return_aux=need_aux, return_mtp=run_mtp
-  )
+  tile_mtp = run_mtp and bool(getattr(config, "mtp_vocab_tiling", False))
+  mtp_hidden = None
+  if tile_mtp:
+    # The MTP head is applied per vocab tile below, like the main head; no MTP logits are materialized.
+    out = model(
+        input_tokens,
+        positions,
+        segment_ids,
+        return_hidden_states=True,
+        return_aux=need_aux,
+        return_mtp=True,
+        return_mtp_hidden=True,
+    )
+    hidden_states = out[1]
+    aux = out[0] if need_aux else None
+    mtp_hidden = out[0]["mtp_hidden"] if need_aux else out[0]
+    mtp_logits = None
+  else:
+    hidden_states, aux, mtp_logits = _single_forward(
+        model, input_tokens, positions, segment_ids, return_aux=need_aux, return_mtp=run_mtp
+    )
   # No dense full-vocab logits here; bridge must use `metrics["z_loss"]` instead of logsumexp.
   if hasattr(model, "_model"):
     model.logits = None
@@ -134,7 +152,29 @@ def tiled_cross_entropy(
 
   mtp_aux_mask = None
   mtp_loss = None
-  if run_mtp and mtp_logits is not None:
+  if tile_mtp and mtp_hidden is not None:
+    m = (
+        target_mask[:, 1:].astype(jnp.float32)
+        if target_mask is not None
+        else jnp.ones_like(target_tokens[:, 1:], dtype=jnp.float32)
+    )
+    if segment_ids is not None:
+      m = m * ((segment_ids[:, :-1] == segment_ids[:, 1:]) & (segment_ids[:, :-1] != 0)).astype(jnp.float32)
+    mtp_aux_mask = jnp.pad(m, ((0, 0), (0, 1)))
+    # Position t predicts token t+1: shift targets left and give the last position zero weight, keeping the
+    # full sequence length so the token count still divides into vocab tiles.
+    mtp_targets = jnp.pad(target_tokens[:, 1:], ((0, 0), (0, 1)))
+    mtp_sum, mtp_z_sum = vocabulary_tiling.vocab_tiling_nnx_loss(
+        _nnx_model(model),
+        mtp_hidden,
+        {"targets": mtp_targets, "targets_segmentation": mtp_aux_mask},
+        config,
+        is_train,
+        head_path_keys=_M3_OUTPUT_HEAD_PATH_KEYS,
+        logits_dtype=jnp.float32,
+    )
+    mtp_loss = (mtp_sum - jax.lax.stop_gradient(mtp_z_sum)) / jnp.maximum(jnp.sum(mtp_aux_mask), 1.0)
+  elif run_mtp and mtp_logits is not None:
     if mtp_logits.shape[1] <= 1:
       mtp_loss = jnp.array(0.0, dtype=jnp.float32)
       mtp_aux_mask = jnp.zeros_like(target_tokens, dtype=jnp.float32)

@@ -2840,6 +2840,13 @@ class Qwen3_8FlashNext(BaseModel):
           " inside, so their gradient is reduce-scattered instead of all-reduced from a replicated copy."
       ),
   )
+  mtp_vocab_tiling: bool = Field(
+      False,
+      description=(
+          "m3 pre-train tiled CE (num_vocab_tiling > 1): also compute the MTP cross entropy in vocab tiles instead of"
+          " materializing full-vocabulary MTP logits."
+      ),
+  )
   ple_peel_first_cycle: bool = Field(
       False,
       description=(
