@@ -2808,7 +2808,8 @@ class Qwen3_8FlashNext(BaseModel):
           "Qwen3.8 hyper-connection (4-stream gated residual): compute the grouped RMSNorm, the stream mix and the"
           " injection gate in a custom-VJP formulation that keeps the [tokens, hc_count * emb_dim] tensors 2-D and in"
           " the compute dtype (no float32 copies of the residual are saved or re-read in the backward pass)."
-  gdn_kernel: Literal["jax", "pallas"] = Field(
+      ),
+  )
   gdn_kernel: Literal["jax", "pallas", "tokamax"] = Field(
       "jax",
       description=(

@@ -65,7 +65,6 @@ class Qwen3_8FlashNextConfig(ModelConfig):  # pylint: disable=invalid-name
   gdn_chunk_inverse: Literal["solve", "block_doubling"] = Field("block_doubling")
   gdn_matmul_precision: Literal["highest", "high", "default"] = Field("highest")
   hc_fused: bool = Field(False)
-  gdn_kernel: Literal["jax", "pallas"] = Field("jax")
   gdn_kernel: Literal["jax", "pallas", "tokamax"] = Field("jax")
   gdn_kda_max_segments: int = Field(64, gt=0)
   gdn_pallas_backward: bool = Field(True)
