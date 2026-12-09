@@ -53,6 +53,7 @@ from maxtext.m3.core import remat as m3_core_remat
 from maxtext.m3.core.sharding import DefaultSharding, Sharding, param_metadata
 from maxtext.m3.models.qwen3_8_flash_next import block_sparse_attention as _qsa_bsa
 from maxtext.m3.models.qwen3_8_flash_next import gdn_boundary
+from maxtext.m3.models.qwen3_8_flash_next import gdn_pallas
 from maxtext.m3.models.qwen3_8_flash_next.block_sparse_attention import (
     compute_qsa_doc_start as _compute_qsa_doc_start,
     get_batch_mesh_axes,
@@ -607,6 +608,164 @@ def jax_chunk_gated_delta_rule(
   return core_out, (final_state if output_final_state else None)
 
 
+def _gdn_kernel_inputs(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    g: jax.Array,
+    beta: jax.Array,
+    chunk_size: int,
+    use_qk_l2norm_in_kernel: bool,
+    segment_ids: jax.Array | None,
+) -> tuple[tuple[jax.Array, ...], int]:
+  """Builds the Pallas GDN kernel operands with exactly the preprocessing of `jax_chunk_gated_delta_rule`."""
+  if use_qk_l2norm_in_kernel:
+    query, key = l2norm(query, dim=-1, eps=1e-6), l2norm(key, dim=-1, eps=1e-6)
+  query, key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (query, key, value, beta, g))
+  b, h_k, s, d_k = key.shape
+  h = value.shape[1]
+  if query.shape[1] != h_k or h % h_k != 0:
+    raise ValueError(f"Expected query heads == key heads ({h_k}) dividing value heads ({h}).")
+  pad_size = (chunk_size - s % chunk_size) % chunk_size
+  if pad_size > 0:
+    query, key, value = (jnp.pad(x, ((0, 0), (0, 0), (0, pad_size), (0, 0))) for x in (query, key, value))
+    beta, g = (jnp.pad(x, ((0, 0), (0, 0), (0, pad_size))) for x in (beta, g))
+    if segment_ids is not None:
+      segment_ids = jnp.pad(segment_ids, ((0, 0), (0, pad_size)))
+  total_s = s + pad_size
+  n = total_s // chunk_size
+  query = query * (1.0 / jnp.sqrt(d_k))
+  g_c = g.reshape(b, h, n, chunk_size)
+  if segment_ids is None:
+    g_cumsum = jnp.cumsum(g_c, axis=-1)
+    ones = jnp.ones((b, total_s), jnp.float32)
+    m_in = m_out = valid = seg = m_keep = ones
+  else:
+    seg_2d = gdn_boundary.canonicalize_segment_ids(jnp.broadcast_to(segment_ids, (b, total_s)))
+    seg = gdn_boundary.encode_segment_ids(seg_2d)
+    masks = gdn_boundary.prepare_chunk_masks(segment_ids, g_c, chunk_size=chunk_size)
+    g_cumsum = masks.g_cumsum
+    valid_b = masks.valid_c.reshape(b, 1, total_s)
+    query = jnp.where(valid_b[..., None], query, 0.0)
+    key = jnp.where(valid_b[..., None], key, 0.0)
+    beta = jnp.where(valid_b, beta, 0.0)
+    m_in, m_out = masks.m_in.reshape(b, total_s), masks.m_out.reshape(b, total_s)
+    valid = valid_b.reshape(b, total_s).astype(jnp.float32)
+    m_keep = jnp.broadcast_to(masks.m_keep.reshape(b, n, 1), (b, n, chunk_size)).reshape(b, total_s)
+  gc = g_cumsum.reshape(b, h, total_s)
+  zeros = jnp.zeros((b, total_s), jnp.float32)
+  hfeat = jnp.stack([beta, gc], axis=-1)
+  hrow = g_cumsum.reshape(b, h, n, 1, chunk_size)
+  bfeat = jnp.stack([m_in, m_out, valid, seg, m_keep, zeros, zeros, zeros], axis=-1)
+  brow = seg.reshape(b, n, 1, chunk_size)
+  return (query, key, value, hfeat, hrow, bfeat, brow), s
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6,))
+def _gdn_pallas_core(query, key, value, g, beta, segment_ids, cfg):
+  return _gdn_pallas_fwd(query, key, value, g, beta, segment_ids, cfg)[0]
+
+
+def _gdn_pallas_fwd(query, key, value, g, beta, segment_ids, cfg):
+  chunk_size, use_l2, _, precision, interpret = cfg
+  operands, s = _gdn_kernel_inputs(query, key, value, g, beta, chunk_size, use_l2, segment_ids)
+  out = gdn_pallas.gdn_chunk_fwd(
+      *operands,
+      chunk_size=chunk_size,
+      precision=_GDN_PRECISIONS[precision],
+      out_dtype=value.dtype,
+      interpret=interpret,
+  )
+  out = jnp.swapaxes(out[:, :, :s, :], 1, 2)
+  return out, (query, key, value, g, beta, segment_ids)
+
+
+def _gdn_pallas_bwd(cfg, res, d_out):
+  """Backward via the VJP of the pure-JAX reference (recomputes its forward)."""
+  chunk_size, use_l2, chunk_inverse, precision, _ = cfg
+  query, key, value, g, beta, segment_ids = res
+
+  def _ref(q, k, v, g_, b_):
+    return jax_chunk_gated_delta_rule(
+        q,
+        k,
+        v,
+        g_,
+        b_,
+        chunk_size=chunk_size,
+        use_qk_l2norm_in_kernel=use_l2,
+        chunk_inverse=chunk_inverse,
+        segment_ids=segment_ids,
+        matmul_precision=precision,
+    )[0]
+
+  _, vjp = jax.vjp(_ref, query, key, value, g, beta)
+  grads = vjp(d_out.astype(value.dtype))
+  seg_ct = None if segment_ids is None else np.zeros(segment_ids.shape, dtype=jax.dtypes.float0)
+  return (*grads, seg_ct)
+
+
+_gdn_pallas_core.defvjp(_gdn_pallas_fwd, _gdn_pallas_bwd)
+
+
+def pallas_chunk_gated_delta_rule(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    g: jax.Array,
+    beta: jax.Array,
+    chunk_size: int = 64,
+    use_qk_l2norm_in_kernel: bool = True,
+    chunk_inverse: str = "block_doubling",
+    segment_ids: jax.Array | None = None,
+    matmul_precision: str = "highest",
+    sharding: Sharding | None = None,
+    interpret: bool | None = None,
+) -> jax.Array:
+  """`jax_chunk_gated_delta_rule` (zero initial state, no final state) with a Pallas TPU forward kernel.
+
+  Inputs are in the model layout ([B, T, H, D] / [B, T, H]); returns the [B, T, H_v, D_v] core output in
+  `value.dtype`. The backward pass is the VJP of the pure-JAX reference. On multi-device AUTO meshes the kernel
+  runs under `shard_map` over the batch (and head, when sharded) axes, which the recurrence is independent across.
+  """
+  b, s, h_k, _ = key.shape
+  h = value.shape[2]
+  mesh = jax.sharding.get_abstract_mesh()
+  if interpret is None:
+    interpret = not m3_kernels.is_tpu_mesh(mesh) if not mesh.empty else jax.default_backend() != "tpu"
+  if segment_ids is not None:
+    segment_ids = jnp.broadcast_to(segment_ids, (b, s))
+  cfg = (chunk_size, bool(use_qk_l2norm_in_kernel), chunk_inverse, matmul_precision, bool(interpret))
+
+  def _run(q, k, v, g_, b_, seg):
+    return _gdn_pallas_core(q, k, v, g_, b_, seg, cfg)
+
+  ctx = resolve_auto_mesh_context(sharding, probe=query)
+  if not ctx.active:
+    return _run(query, key, value, g, beta, segment_ids)
+  b_spec = ctx.batch_spec(b)
+  head_axes = get_heads_mesh_axes(ctx.sharding)
+  n_head_shards = math.prod(ctx.mesh.shape[ax] for ax in head_axes) if head_axes else 1
+  h_spec = head_axes if (head_axes and h_k % n_head_shards == 0 and h % n_head_shards == 0) else None
+  P = jax.sharding.PartitionSpec
+  x_spec, gb_spec = P(b_spec, None, h_spec, None), P(b_spec, None, h_spec)
+  if segment_ids is None:
+    return jax.shard_map(
+        lambda q, k, v, g_, b_: _run(q, k, v, g_, b_, None),
+        mesh=ctx.shmap_mesh,
+        in_specs=(x_spec, x_spec, x_spec, gb_spec, gb_spec),
+        out_specs=x_spec,
+        check_vma=False,
+    )(query, key, value, g, beta)
+  return jax.shard_map(
+      _run,
+      mesh=ctx.shmap_mesh,
+      in_specs=(x_spec, x_spec, x_spec, gb_spec, gb_spec, P(b_spec, None)),
+      out_specs=x_spec,
+      check_vma=False,
+  )(query, key, value, g, beta, segment_ids)
+
+
 def jax_recurrent_gated_delta_rule(
     query: jax.Array,
     key: jax.Array,
@@ -705,9 +864,13 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       output_gate_activation: str,
       chunk_inverse: str = "block_doubling",
       matmul_precision: str = "highest",
+      kernel: str = "jax",
       rngs: nnx.Rngs,
   ):
     sharding_obj = sharding or DefaultSharding()
+    if kernel not in ("jax", "pallas"):
+      raise ValueError(f"Expected kernel in ('jax', 'pallas'), got {kernel!r}.")
+    self.kernel, self.sharding = kernel, sharding_obj
     if matmul_precision not in _GDN_PRECISIONS:
       raise ValueError(f"Expected matmul_precision in {tuple(_GDN_PRECISIONS)}, got {matmul_precision!r}.")
     self.matmul_precision = matmul_precision
@@ -806,6 +969,21 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           segment_ids=segment_ids,
           init_seg=init_seg,
       )
+    elif self.kernel == "pallas" and initial_state is None and not output_final_state and init_seg is None:
+      core_attn_out = pallas_chunk_gated_delta_rule(
+          query,
+          key,
+          value,
+          g=g,
+          beta=beta,
+          chunk_size=self.chunk_size,
+          use_qk_l2norm_in_kernel=True,
+          chunk_inverse=self.chunk_inverse,
+          segment_ids=segment_ids,
+          matmul_precision=self.matmul_precision,
+          sharding=self.sharding,
+      )
+      last_state = None
     else:
       core_attn_out, last_state = jax_chunk_gated_delta_rule(
           query,
@@ -2278,6 +2456,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           output_gate_activation=str(c.gdn_output_gate_activation),
           chunk_inverse=str(c.gdn_chunk_inverse),
           matmul_precision=str(getattr(c, "gdn_matmul_precision", "highest")),
+          kernel=str(getattr(c, "gdn_kernel", "jax")),
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(
