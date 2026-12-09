@@ -2316,8 +2316,13 @@ def apply_scanned_cycles(
     return_aux: bool = False,
     remat: bool = False,
     remat_policy: Any = None,
+    peel_ple_cycle: bool = False,
 ) -> Any:
-  """Executes scan over stacked cycle weights with per-sublayer checkpoint barriers."""
+  """Executes scan over stacked cycle weights with per-sublayer checkpoint barriers.
+
+  `peel_ple_cycle` runs cycle 0 (the one holding the PLE layer) outside the scan with PLE applied
+  unconditionally, and scans cycles 1.. without it, so the scan body has no `lax.cond` around PLE.
+  """
   eff_policy = _coerce_remat_callable(remat_policy)
   if eff_policy is None and remat:
     eff_policy = cp.nothing_saveable
@@ -2375,16 +2380,22 @@ def apply_scanned_cycles(
   }
   ple_kw = {k: v for k, v in (("conv_mask", conv_mask), ("segment_ids", segment_ids)) if v is not None}
 
-  def _run_slot(name: str, h_in: jax.Array, p_slice: Any, r_slice: Any, cyc_idx: jax.Array) -> Any:
+  peel = bool(peel_ple_cycle) and p_def is not None and ple_input_ids is not None and num_cycles > 1
+
+  def _run_slot(
+      name: str, h_in: jax.Array, p_slice: Any, r_slice: Any, cyc_idx: jax.Array, ple_mode: str = "cond"
+  ) -> Any:
     gd = sub_defs[name]
     lp = jax.tree.map(_strip_cycle_axis, p_slice, is_leaf=_is_nnx_var)
     lr = jax.tree.map(_strip_cycle_axis, r_slice, is_leaf=_is_nnx_var)
     # Keep `jax.lax.cond` inside `gdn_1`'s outer `jax.checkpoint` (matching unscanned `layers_1`) so
     # `cond` linearization never pads the false branch with `p_params`-shaped residuals across cycles.
-    with_ple = name == "gdn_1" and p_def is not None and ple_input_ids is not None
+    with_ple = name == "gdn_1" and p_def is not None and ple_input_ids is not None and ple_mode != "off"
 
     def _eval_slot(x_in, p_in, r_in, kw_in, cyc_in, pp_in, pr_in, pids_in, pkw_in):
-      if with_ple:
+      if with_ple and ple_mode == "on":
+        x_in = shard_batch(x_in + nnx.merge(p_def, pp_in, pr_in)(x_in, pids_in, **pkw_in), cyc_sharding)
+      elif with_ple:
         x_in = jax.lax.cond(
             cyc_in == 0,
             lambda z: z + nnx.merge(p_def, pp_in, pr_in)(z, pids_in, **pkw_in),
@@ -2414,27 +2425,41 @@ def apply_scanned_cycles(
       return jax.checkpoint(_eval_slot, policy=eff_policy, prevent_cse=True)(*args)
     return _eval_slot(*args)
 
-  def scan_fn(carry, xs):
-    p_slices, r_slices, cyc_idx = xs
+  def _cycle(carry, p_slices, r_slices, cyc_idx, ple_mode):
     h = shard_batch(carry, cyc_sharding)
     if return_aux:
-      h, a0 = _run_slot("gdn_0", h, p_slices["gdn_0"], r_slices["gdn_0"], cyc_idx)
-      h, a1 = _run_slot("gdn_1", shard_batch(h, cyc_sharding), p_slices["gdn_1"], r_slices["gdn_1"], cyc_idx)
-      h, a2 = _run_slot("gdn_2", shard_batch(h, cyc_sharding), p_slices["gdn_2"], r_slices["gdn_2"], cyc_idx)
-      h, a3 = _run_slot("qsa_3", shard_batch(h, cyc_sharding), p_slices["qsa_3"], r_slices["qsa_3"], cyc_idx)
+      h, a0 = _run_slot("gdn_0", h, p_slices["gdn_0"], r_slices["gdn_0"], cyc_idx, ple_mode)
+      h, a1 = _run_slot("gdn_1", shard_batch(h, cyc_sharding), p_slices["gdn_1"], r_slices["gdn_1"], cyc_idx, ple_mode)
+      h, a2 = _run_slot("gdn_2", shard_batch(h, cyc_sharding), p_slices["gdn_2"], r_slices["gdn_2"], cyc_idx, ple_mode)
+      h, a3 = _run_slot("qsa_3", shard_batch(h, cyc_sharding), p_slices["qsa_3"], r_slices["qsa_3"], cyc_idx, ple_mode)
       return shard_batch(h, cyc_sharding), (a0, a1, a2, a3)
-    h = shard_batch(_run_slot("gdn_0", h, p_slices["gdn_0"], r_slices["gdn_0"], cyc_idx), cyc_sharding)
-    h = shard_batch(_run_slot("gdn_1", h, p_slices["gdn_1"], r_slices["gdn_1"], cyc_idx), cyc_sharding)
-    h = shard_batch(_run_slot("gdn_2", h, p_slices["gdn_2"], r_slices["gdn_2"], cyc_idx), cyc_sharding)
-    h = shard_batch(_run_slot("qsa_3", h, p_slices["qsa_3"], r_slices["qsa_3"], cyc_idx), cyc_sharding)
+    h = shard_batch(_run_slot("gdn_0", h, p_slices["gdn_0"], r_slices["gdn_0"], cyc_idx, ple_mode), cyc_sharding)
+    h = shard_batch(_run_slot("gdn_1", h, p_slices["gdn_1"], r_slices["gdn_1"], cyc_idx, ple_mode), cyc_sharding)
+    h = shard_batch(_run_slot("gdn_2", h, p_slices["gdn_2"], r_slices["gdn_2"], cyc_idx, ple_mode), cyc_sharding)
+    h = shard_batch(_run_slot("qsa_3", h, p_slices["qsa_3"], r_slices["qsa_3"], cyc_idx, ple_mode), cyc_sharding)
     return h, None
+
+  def scan_fn(carry, xs):
+    p_slices, r_slices, cyc_idx = xs
+    return _cycle(carry, p_slices, r_slices, cyc_idx, "off" if peel else "cond")
+
+  def _take(tree, sl):
+    return jax.tree.map(lambda v: v.replace(v.get_value()[sl]) if _is_nnx_var(v) else v[sl], tree, is_leaf=_is_nnx_var)
+
+  first_aux = None
+  scan_params, scan_rests, cyc_ids, n_scan = sub_params, sub_rests, jnp.arange(num_cycles), num_cycles
+  if peel:
+    hidden_states, first_aux = _cycle(hidden_states, _take(sub_params, 0), _take(sub_rests, 0), jnp.int32(0), "on")
+    scan_params, scan_rests = _take(sub_params, slice(1, None)), _take(sub_rests, slice(1, None))
+    cyc_ids, n_scan = jnp.arange(1, num_cycles), num_cycles - 1
 
   # Retain the trip-count-1 while loop as a memory barrier when `num_cycles == 1` so XLA does not
   # inline the single cycle and overlap activation temporaries across the remat boundary.
-  with m3_core_remat.trip_count_one_scan_barrier(num_cycles == 1):
-    res = jax.lax.scan(scan_fn, hidden_states, (sub_params, sub_rests, jnp.arange(num_cycles)))
+  with m3_core_remat.trip_count_one_scan_barrier(n_scan == 1):
+    res = jax.lax.scan(scan_fn, hidden_states, (scan_params, scan_rests, cyc_ids))
   if return_aux:
-    return res[0], [jax.tree.map(lambda x, c=c: x[c], res[1][k]) for c in range(num_cycles) for k in range(4)]
+    auxs = [jax.tree.map(lambda x, c=c: x[c], res[1][k]) for c in range(n_scan) for k in range(4)]
+    return res[0], (list(first_aux) + auxs) if peel else auxs
   return res[0]
 
 
@@ -2740,6 +2765,7 @@ class Qwen3_8Decoder(nnx.Module):
     self.dtype, self.weight_dtype = dt, wdt
     self.token_embedder = nnx.Embed(self.vocab_size, self.emb_dim, dtype=dt, param_dtype=wdt, rngs=rngs)
     self.ple_layer_id = int(c.ple_layer_id) if bool(c.use_ple_layer) else None
+    self.peel_ple_cycle = bool(getattr(c, "ple_peel_first_cycle", False))
     if self.scan_layers:
       if int(config.inhomogeneous_layer_cycle_interval) != 4:
         raise ValueError(
@@ -2801,6 +2827,7 @@ class Qwen3_8Decoder(nnx.Module):
           return_aux=return_aux,
           remat=self.remat,
           remat_policy=eff_policy,
+          peel_ple_cycle=self.peel_ple_cycle,
       )
       h, aux_list = res if return_aux else (res, [])
     else:

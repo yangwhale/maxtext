@@ -2840,6 +2840,13 @@ class Qwen3_8FlashNext(BaseModel):
           " inside, so their gradient is reduce-scattered instead of all-reduced from a replicated copy."
       ),
   )
+  ple_peel_first_cycle: bool = Field(
+      False,
+      description=(
+          "Scanned Qwen3.8 decoder: run the first 4-layer cycle (which holds the PLE layer) outside the layer scan"
+          " so the scan body has no lax.cond around PLE."
+      ),
+  )
   ple_routed_lookup: bool = Field(
       False,
       description=(
