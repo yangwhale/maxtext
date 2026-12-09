@@ -2840,6 +2840,14 @@ class Qwen3_8FlashNext(BaseModel):
           " inside, so their gradient is reduce-scattered instead of all-reduced from a replicated copy."
       ),
   )
+  moe_gate_up_3d: bool = Field(
+      False,
+      description=(
+          "Qwen3.8: store routed-expert gate_up_proj as (E, H, 2I) instead of (E, H, 2, I), the layout the grouped"
+          " matmul consumes (no relayout of the gathered weights or of their gradient). Requires tensor parallelism 1."
+          " Checkpoint conversion still expects the 4D layout."
+      ),
+  )
   mtp_vocab_tiling: bool = Field(
       False,
       description=(

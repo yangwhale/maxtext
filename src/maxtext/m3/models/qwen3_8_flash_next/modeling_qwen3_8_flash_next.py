@@ -1331,11 +1331,13 @@ class Qwen3_8Experts(nnx.Module):
       sharding: Sharding | None = None,
       *,
       executor: m3_moe.MoEExecutor | None = None,
+      gate_up_3d: bool = False,
       rngs: nnx.Rngs,
   ):
     self.num_experts = num_experts
     self.emb_dim = emb_dim
     self.moe_mlp_dim = moe_mlp_dim
+    self.gate_up_3d = gate_up_3d
     self.dtype = dtype
     sharding_obj = sharding or DefaultSharding()
     self.sharding = sharding_obj
@@ -1356,16 +1358,19 @@ class Qwen3_8Experts(nnx.Module):
     else:
       self.executor = m3_moe.RAGGED_DOT
 
-    gu_shape = (num_experts, emb_dim, 2, moe_mlp_dim)
+    # gate_up_3d stores gate_up_proj as (E, H, 2I) ([gate | up] along the last axis), the layout the grouped
+    # matmul consumes; the 4D (E, H, 2, I) default is relaid out on every use. 3D cannot be tensor-parallel.
+    gu_shape = (num_experts, emb_dim, 2 * moe_mlp_dim) if gate_up_3d else (num_experts, emb_dim, 2, moe_mlp_dim)
     dn_shape = (num_experts, moe_mlp_dim, emb_dim)
-    gu_meta = (
-        param_metadata(sharding_obj, "gate_up_proj", ("experts", "expert_embed", None, "expert_mlp")) if use_meta else {}
-    )
+    gu_axes = ("experts", "expert_embed", None) if gate_up_3d else ("experts", "expert_embed", None, "expert_mlp")
+    gu_meta = param_metadata(sharding_obj, "gate_up_proj", gu_axes) if use_meta else {}
     dn_meta = param_metadata(sharding_obj, "down_proj", ("experts", "expert_mlp", "expert_embed")) if use_meta else {}
-    self.gate_up_proj = nnx.Param(
-        nnx.initializers.lecun_normal(in_axis=1, out_axis=3, batch_axis=(0, 2))(rngs.params(), gu_shape, weight_dtype),
-        **gu_meta,
+    gu_init = (
+        nnx.initializers.lecun_normal(in_axis=1, out_axis=2, batch_axis=(0,))
+        if gate_up_3d
+        else nnx.initializers.lecun_normal(in_axis=1, out_axis=3, batch_axis=(0, 2))
     )
+    self.gate_up_proj = nnx.Param(gu_init(rngs.params(), gu_shape, weight_dtype), **gu_meta)
     self.down_proj = nnx.Param(
         nnx.initializers.lecun_normal(in_axis=1, out_axis=2, batch_axis=(0,))(rngs.params(), dn_shape, weight_dtype),
         **dn_meta,
@@ -1513,6 +1518,7 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
       *,
       shared_expert_intermediate_size: int,
       executor: m3_moe.MoEExecutor | None = None,
+      gate_up_3d: bool = False,
       rngs: nnx.Rngs,
   ):
     if shared_expert_intermediate_size <= 0:
@@ -1544,6 +1550,7 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
         weight_dtype=weight_dtype,
         sharding=sharding,
         executor=executor,
+        gate_up_3d=gate_up_3d,
         rngs=rngs,
     )
     self.shared_expert = Qwen3_8MLP(
@@ -2150,6 +2157,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
         dtype=dt,
         weight_dtype=wdt,
         executor=moe_executor,
+        gate_up_3d=bool(getattr(c, "moe_gate_up_3d", False)),
     )
     self.ple = build_ple_layer(c, layer_idx, sharding=sharding_obj, rngs=rngs) if include_ple else None
 
