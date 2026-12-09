@@ -44,6 +44,7 @@ from jax import checkpoint_policies as cp
 from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 import numpy as np
+from maxtext.common.common_types import UntrainableParam
 from maxtext.kernels.tokamax_splash_attention import splash_attention_kernel as tokamax_splash_kernel
 from maxtext.kernels.tokamax_splash_attention import splash_attention_mask as tokamax_splash_mask
 from maxtext.m3.core import kernels as m3_kernels
@@ -1695,11 +1696,13 @@ class Qwen3_8NGramEmbedding(nnx.Module):
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
       sharding: Sharding | None = None,
+      freeze_table: bool = True,
       *,
       rngs: nnx.Rngs,
   ):
     super().__init__()
     self.sharding = sharding or DefaultSharding()
+    self.freeze_table = freeze_table
     self.ple_embed_dim = ple_embed_dim
     self.ngram_size = ngram_size
     self.heads_per_ngram = heads_per_ngram
@@ -1739,9 +1742,19 @@ class Qwen3_8NGramEmbedding(nnx.Module):
 
     self._mult_bytes_tuple = tuple(tuple((m >> (8 * b)) & 0xFF for b in range(8)) for m in self.layer_multipliers)
 
+    # A frozen table is read-only: it is stored in the compute dtype (the lookup casts to it anyway, so a
+    # bfloat16 checkpoint reads back bit for bit) and as `UntrainableParam`, which the optimizer gives no
+    # update, no weight decay and no state, and which stops the gradient at the read.
     self.ngram_embedding = nnx.Embed(
-        self.padded_vocab_size, head_dim_per_ngram, dtype=dtype, param_dtype=weight_dtype, rngs=rngs
+        self.padded_vocab_size,
+        head_dim_per_ngram,
+        dtype=dtype,
+        param_dtype=dtype if freeze_table else weight_dtype,
+        rngs=rngs,
     )
+    if freeze_table:
+      table = self.ngram_embedding.embedding
+      self.ngram_embedding.embedding = UntrainableParam(table.get_value(), **table.get_metadata())
 
   @property
   def head_vocab_sizes_arr(self) -> jax.Array:
@@ -1792,8 +1805,9 @@ class Qwen3_8NGramEmbedding(nnx.Module):
     mesh = jax.sharding.get_abstract_mesh()
     if not mesh.empty and mesh.size > 1:
       ngram_ids = jax.lax.with_sharding_constraint(ngram_ids, jax.sharding.PartitionSpec())
-    # Frozen PLE table: read-only lookup, no gradient back to the table.
-    embeds = shard_batch(_frozen_embed_lookup(self.ngram_embedding, ngram_ids), self.sharding)
+    # Frozen PLE table: read-only lookup, no gradient back to the table (`UntrainableParam` stops it).
+    lookup = _frozen_embed_lookup(self.ngram_embedding, ngram_ids) if self.freeze_table else self.ngram_embedding(ngram_ids)
+    embeds = shard_batch(lookup, self.sharding)
     return embeds.reshape(input_ids.shape[0], -1, self.ple_embed_dim)
 
 
@@ -1818,6 +1832,7 @@ class Qwen3_8PLELayer(nnx.Module):
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
       sharding: Sharding | None = None,
+      freeze_table: bool = True,
       *,
       rngs: nnx.Rngs,
   ):
@@ -1842,6 +1857,7 @@ class Qwen3_8PLELayer(nnx.Module):
         dtype,
         weight_dtype,
         sharding=sharding_obj,
+        freeze_table=freeze_table,
         rngs=rngs,
     )
 
@@ -1952,6 +1968,7 @@ def build_ple_layer(
       dtype=dt,
       weight_dtype=wdt,
       sharding=sharding,
+      freeze_table=bool(getattr(c, "ple_freeze_table", True)),
       rngs=rngs,
   )
 

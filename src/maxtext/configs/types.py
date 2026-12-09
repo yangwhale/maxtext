@@ -2826,6 +2826,13 @@ class Qwen3_8FlashNext(BaseModel):
   )
   split_ngram_parts: int = Field(128, description="Number of embedding shards for PLE.")
   ple_seed: int = Field(1234, description="Hash seed for PLE n-gram hashing.")
+  ple_freeze_table: bool = Field(
+      True,
+      description=(
+          "Freeze the PLE n-gram table: stored in the compute dtype as `UntrainableParam`, so it gets no gradient,"
+          " no optimizer state and no weight decay."
+      ),
+  )
   ple_eos_token_id: int = Field(248044, description="EOS token ID used for PLE n-gram boundary resets (HF eos_token_id).")
 
 
