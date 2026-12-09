@@ -618,11 +618,16 @@ def _gdn_kernel_inputs(
     use_qk_l2norm_in_kernel: bool,
     segment_ids: jax.Array | None,
 ) -> tuple[tuple[jax.Array, ...], int]:
-  """Builds the Pallas GDN kernel operands with exactly the preprocessing of `jax_chunk_gated_delta_rule`."""
+  """Builds the Pallas GDN kernel operands, mirroring the preprocessing of `jax_chunk_gated_delta_rule`.
+
+  q/k (after l2norm) and v stay in their input dtype; the float32 cast, the 1/sqrt(d_k) scaling of q and the
+  padding masks of q/k/beta happen inside the kernels. Returns ((q, k, v, beta, gc, bfeat, brow), seq_len).
+  """
   if use_qk_l2norm_in_kernel:
     query, key = l2norm(query, dim=-1, eps=1e-6), l2norm(key, dim=-1, eps=1e-6)
-  query, key, value, beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (query, key, value, beta, g))
-  b, h_k, s, d_k = key.shape
+  query, key, value = (jnp.swapaxes(x, 1, 2) for x in (query, key, value))
+  beta, g = (jnp.swapaxes(x.astype(jnp.float32), 1, 2) for x in (beta, g))
+  b, h_k, s, _ = key.shape
   h = value.shape[1]
   if query.shape[1] != h_k or h % h_k != 0:
     raise ValueError(f"Expected query heads == key heads ({h_k}) dividing value heads ({h}).")
@@ -634,7 +639,6 @@ def _gdn_kernel_inputs(
       segment_ids = jnp.pad(segment_ids, ((0, 0), (0, pad_size)))
   total_s = s + pad_size
   n = total_s // chunk_size
-  query = query * (1.0 / jnp.sqrt(d_k))
   g_c = g.reshape(b, h, n, chunk_size)
   if segment_ids is None:
     g_cumsum = jnp.cumsum(g_c, axis=-1)
@@ -645,12 +649,8 @@ def _gdn_kernel_inputs(
     seg = gdn_boundary.encode_segment_ids(seg_2d)
     masks = gdn_boundary.prepare_chunk_masks(segment_ids, g_c, chunk_size=chunk_size)
     g_cumsum = masks.g_cumsum
-    valid_b = masks.valid_c.reshape(b, 1, total_s)
-    query = jnp.where(valid_b[..., None], query, 0.0)
-    key = jnp.where(valid_b[..., None], key, 0.0)
-    beta = jnp.where(valid_b, beta, 0.0)
     m_in, m_out = masks.m_in.reshape(b, total_s), masks.m_out.reshape(b, total_s)
-    valid = valid_b.reshape(b, total_s).astype(jnp.float32)
+    valid = masks.valid_c.reshape(b, total_s).astype(jnp.float32)
     m_keep = jnp.broadcast_to(masks.m_keep.reshape(b, n, 1), (b, n, chunk_size)).reshape(b, total_s)
   gc = g_cumsum.reshape(b, h, total_s)
   zeros = jnp.zeros((b, total_s), jnp.float32)

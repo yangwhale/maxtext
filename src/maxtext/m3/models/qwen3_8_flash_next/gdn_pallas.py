@@ -37,6 +37,7 @@ import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
+import numpy as np
 
 # Column layout of the per-token batch features (shared by all heads), shape (b, s, NUM_BFEAT).
 BF_M_IN, BF_M_OUT, BF_VALID, BF_SEG, BF_M_KEEP = 0, 1, 2, 3, 4
@@ -49,6 +50,11 @@ NUM_HFEAT = 2
 def _dot(a: jax.Array, b: jax.Array, precision, *, trans_a: bool = False, trans_b: bool = False) -> jax.Array:
   dims = (((0,) if trans_a else (1,)), ((1,) if trans_b else (0,)))
   return jax.lax.dot_general(a, b, (dims, ((), ())), precision=precision, preferred_element_type=jnp.float32)
+
+
+def _q_scale(d_k: int) -> float:
+  """1/sqrt(d_k) rounded as the float32 JAX expression `1.0 / jnp.sqrt(d_k)` rounds it."""
+  return float(np.float32(1.0) / np.sqrt(np.float32(d_k)))
 
 
 def _unit_lower_inverse(s_mat: jax.Array, chunk_size: int) -> jax.Array:
@@ -69,15 +75,17 @@ def _unit_lower_inverse(s_mat: jax.Array, chunk_size: int) -> jax.Array:
 class _Chunk:
   """Per-chunk quantities shared by the value heads of one GQA group."""
 
-  def __init__(self, q_ref, k_ref, bcol_ref, brow_ref, chunk_size, precision):
+  def __init__(self, q_ref, k_ref, bcol_ref, brow_ref, chunk_size, precision, scale):
     c = chunk_size
     self.c = c
-    self.q = q_ref[...].astype(jnp.float32)  # (c, dk), pre-scaled by 1/sqrt(dk) and zeroed on padding
-    self.k = k_ref[...].astype(jnp.float32)  # (c, dk), zeroed on padding
     bcol = bcol_ref[...]  # (c, NUM_BFEAT)
     self.m_in = bcol[:, BF_M_IN : BF_M_IN + 1]
     self.m_out = bcol[:, BF_M_OUT : BF_M_OUT + 1]
     self.valid = bcol[:, BF_VALID : BF_VALID + 1]
+    self.is_valid = self.valid > 0.5
+    # q is scaled by 1/sqrt(dk) in float32; q/k are zeroed on padding tokens (as in the JAX path).
+    self.q = jnp.where(self.is_valid, q_ref[...].astype(jnp.float32) * scale, 0.0)  # (c, dk)
+    self.k = jnp.where(self.is_valid, k_ref[...].astype(jnp.float32), 0.0)  # (c, dk)
     seg = bcol[:, BF_SEG : BF_SEG + 1]
     self.m_keep = bcol[0:1, BF_M_KEEP : BF_M_KEEP + 1]  # (1, 1), constant over the chunk
     seg_row = brow_ref[...]  # (1, c)
@@ -95,7 +103,7 @@ class _HeadFwd:
   def __init__(self, ch: _Chunk, v, hcol, gc_row, state, precision):
     c = ch.c
     self.v = v
-    self.beta = hcol[:, HF_BETA : HF_BETA + 1]  # (c, 1), zeroed on padding
+    self.beta = jnp.where(ch.is_valid, hcol[:, HF_BETA : HF_BETA + 1], 0.0)  # (c, 1), zeroed on padding
     self.gc = gc = hcol[:, HF_GC : HF_GC + 1]  # (c, 1) segment-local cumsum of g
     gl = gc[c - 1 : c, :]  # (1, 1)
     self.decay = jnp.exp(jnp.where(ch.causal, gc - gc_row, -1e30))
@@ -126,6 +134,7 @@ def _gdn_fwd_kernel(
     chunk_size: int,
     rep: int,
     precision,
+    scale: float,
     emit_states: bool,
 ):
   if emit_states:
@@ -137,13 +146,13 @@ def _gdn_fwd_kernel(
   def _():
     state_ref[...] = jnp.zeros_like(state_ref)
 
-  ch = _Chunk(q_ref, k_ref, bcol_ref, brow_ref, chunk_size, precision)
+  ch = _Chunk(q_ref, k_ref, bcol_ref, brow_ref, chunk_size, precision, scale)
   for r in range(rep):
     state = state_ref[r]
     if emit_states:
       states_out_ref[r] = state
     hd = _HeadFwd(ch, v_ref[r].astype(jnp.float32), hcol_ref[r], hrow_ref[r], state, precision)
-    o_ref[r] = jnp.where(ch.valid > 0.5, hd.out, 0.0).astype(o_ref.dtype)
+    o_ref[r] = jnp.where(ch.is_valid, hd.out, 0.0).astype(o_ref.dtype)
     state_ref[r] = hd.next_state
 
 
@@ -166,10 +175,11 @@ def gdn_chunk_fwd(
   """Runs the GDN chunk recurrence from a zero initial state.
 
   Args:
-    query: (b, h_k, s, d_k) float32, scaled by 1/sqrt(d_k), zeroed on padding tokens.
-    key: (b, h_k, s, d_k) float32, zeroed on padding tokens.
-    value: (b, h, s, d_v) float32 (h = rep * h_k; value head i uses key head i // rep).
-    hfeat: (b, h, s, NUM_HFEAT) float32 per-token head features (beta zeroed on padding, segment-local cumsum g).
+    query: (b, h_k, s, d_k) (l2-normalized) queries in any float dtype; scaled by 1/sqrt(d_k) and zeroed on
+      padding tokens in the kernel, in float32.
+    key: (b, h_k, s, d_k) keys in any float dtype; zeroed on padding tokens in the kernel.
+    value: (b, h, s, d_v) values in any float dtype (h = rep * h_k; value head i uses key head i // rep).
+    hfeat: (b, h, s, NUM_HFEAT) float32 per-token head features (beta, segment-local cumsum g).
     hrow: (b, h, n, 1, chunk_size) float32 segment-local cumsum g laid out as rows.
     bfeat: (b, s, NUM_BFEAT) float32 per-token boundary masks and encoded segment id.
     brow: (b, n, 1, chunk_size) float32 encoded segment id laid out as rows.
@@ -184,7 +194,9 @@ def gdn_chunk_fwd(
   c = chunk_size
   n = s // c
   sq = pl.squeezed
-  kernel = functools.partial(_gdn_fwd_kernel, chunk_size=c, rep=rep, precision=precision, emit_states=emit_states)
+  kernel = functools.partial(
+      _gdn_fwd_kernel, chunk_size=c, rep=rep, precision=precision, scale=_q_scale(d_k), emit_states=emit_states
+  )
   out_specs = pl.BlockSpec((sq, rep, c, d_v), lambda bi, hi, ni: (bi, hi, ni, 0))
   out_shape = jax.ShapeDtypeStruct((b, h, s, d_v), out_dtype)
   if emit_states:
@@ -231,12 +243,13 @@ def _gdn_bwd_kernel(
     chunk_size: int,
     rep: int,
     precision,
+    scale: float,
 ):
   """One chunk of the reverse sweep: recomputes the chunk forward from its entry state, then backpropagates.
 
   `ds_ref[r]` carries dL/dS of value head r for the state leaving the current chunk (zero after the last chunk).
-  Gradients are with respect to the kernel operands (scaled/masked q, masked k, v, masked beta, segment-local
-  cumsum g); dq/dk are accumulated over the GQA group. The JAX preprocessing around the kernel is differentiated
+  Gradients are with respect to the kernel operands (q, k, v, beta, segment-local cumsum g), i.e. they include
+  the in-kernel scaling and padding masks; dq/dk are accumulated over the GQA group. The JAX preprocessing around the kernel is differentiated
   by JAX.
   """
   c = chunk_size
@@ -247,7 +260,7 @@ def _gdn_bwd_kernel(
   def _():
     ds_ref[...] = jnp.zeros_like(ds_ref)
 
-  ch = _Chunk(q_ref, k_ref, bcol_ref, brow_ref, chunk_size, precision)
+  ch = _Chunk(q_ref, k_ref, bcol_ref, brow_ref, chunk_size, precision, scale)
   q, k = ch.q, ch.k
   ones = jnp.ones((c, 128), jnp.float32)
   last = jax.lax.broadcasted_iota(jnp.int32, (c, 1), 0) == c - 1
@@ -257,7 +270,7 @@ def _gdn_bwd_kernel(
     state = s_ref[r]
     ds_next = ds_ref[r]
     hd = _HeadFwd(ch, v_ref[r].astype(jnp.float32), hcol_ref[r], hrow_ref[r], state, precision)
-    d_out = jnp.where(ch.valid > 0.5, do_ref[r].astype(jnp.float32), 0.0)
+    d_out = jnp.where(ch.is_valid, do_ref[r].astype(jnp.float32), 0.0)
     k_state = k * hd.e
 
     d_vnew = dot(hd.p, d_out, trans_a=True) + dot(k_state, ds_next)
@@ -297,11 +310,11 @@ def _gdn_bwd_kernel(
     d_gc = jnp.sum(d_dec, axis=1, keepdims=True) - col_sum + d_gf * hd.g_fwd - d_e * hd.e
     d_gl = jnp.sum(d_e * hd.e, axis=0, keepdims=True) + d_dl * hd.decay_last
     d_gc = d_gc + jnp.where(last, d_gl, 0.0)
-    dv_ref[r] = d_vb * hd.beta
-    dbeta_ref[r] = d_beta
+    dv_ref[r] = (d_vb * hd.beta).astype(dv_ref.dtype)
+    dbeta_ref[r] = jnp.where(ch.is_valid, d_beta, 0.0)
     dgc_ref[r] = d_gc
-  dq_ref[...] = d_q
-  dk_ref[...] = d_k
+  dq_ref[...] = jnp.where(ch.is_valid, d_q * scale, 0.0).astype(dq_ref.dtype)
+  dk_ref[...] = jnp.where(ch.is_valid, d_k, 0.0).astype(dk_ref.dtype)
 
 
 @functools.partial(jax.jit, static_argnames=("chunk_size", "precision", "interpret"))
@@ -322,7 +335,8 @@ def gdn_chunk_bwd(
 ) -> tuple[jax.Array, ...]:
   """Reverse sweep of `gdn_chunk_fwd`.
 
-  Returns float32 (dq, dk) of shape (b, h_k, s, d_k), dv (b, h, s, d_v), dbeta and dgc (b, h, s, 1).
+  Returns (dq, dk) of shape (b, h_k, s, d_k) in the dtype of query/key, dv (b, h, s, d_v) in the dtype of
+  value, and float32 dbeta and dgc (b, h, s, 1).
   """
   b, h_k, s, d_k = key.shape
   h, d_v = value.shape[1], value.shape[-1]
@@ -331,7 +345,7 @@ def gdn_chunk_bwd(
   n = s // c
   sq = pl.squeezed
   rc = lambda ni: n - 1 - ni  # reverse chunk order
-  kernel = functools.partial(_gdn_bwd_kernel, chunk_size=c, rep=rep, precision=precision)
+  kernel = functools.partial(_gdn_bwd_kernel, chunk_size=c, rep=rep, precision=precision, scale=_q_scale(d_k))
   kv_tok = lambda d: pl.BlockSpec((sq, sq, c, d), lambda bi, hi, ni: (bi, hi, rc(ni), 0))
   grp_tok = lambda d: pl.BlockSpec((sq, rep, c, d), lambda bi, hi, ni: (bi, hi, rc(ni), 0))
   return pl.pallas_call(
@@ -350,9 +364,9 @@ def gdn_chunk_bwd(
       ],
       out_specs=[kv_tok(d_k), kv_tok(d_k), grp_tok(d_v), grp_tok(1), grp_tok(1)],
       out_shape=[
-          jax.ShapeDtypeStruct((b, h_k, s, d_k), jnp.float32),
-          jax.ShapeDtypeStruct((b, h_k, s, d_k), jnp.float32),
-          jax.ShapeDtypeStruct((b, h, s, d_v), jnp.float32),
+          jax.ShapeDtypeStruct((b, h_k, s, d_k), query.dtype),
+          jax.ShapeDtypeStruct((b, h_k, s, d_k), key.dtype),
+          jax.ShapeDtypeStruct((b, h, s, d_v), value.dtype),
           jax.ShapeDtypeStruct((b, h, s, 1), jnp.float32),
           jax.ShapeDtypeStruct((b, h, s, 1), jnp.float32),
       ],
