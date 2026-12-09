@@ -28,7 +28,6 @@ from maxtext.utils.sharding import (
     FSDP_MESH_AXES,
 )
 from maxtext.common.common_types import ShardMode
-from maxtext.utils import max_utils
 
 
 # Submodule names whose params are used by logits_from_hidden_states_for_vocab_tiling:
@@ -37,7 +36,7 @@ from maxtext.utils import max_utils
 _OUTPUT_HEAD_PATH_KEYS = ("token_embedder", "shared_embedding", "decoder_norm", "logits_dense")
 
 
-def _is_output_head_param_path(path, _value):
+def _is_output_head_param_path(path, _value, path_keys=_OUTPUT_HEAD_PATH_KEYS):
   """Filter for nnx.split: True when the param path belongs to the output head."""
 
   # JAX path entries differ by key type: DictKey uses .key, GetAttrKey uses .name
@@ -51,10 +50,25 @@ def _is_output_head_param_path(path, _value):
     return str(k)
 
   keys = [_name(k) for k in path]
-  return any(k in keys for k in _OUTPUT_HEAD_PATH_KEYS)
+  return any(k in keys for k in path_keys)
 
 
-def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
+def cross_entropy_with_integer_labels(logits, labels, z_loss=0.0):
+  """Cross entropy for integer labels, plus the z-loss term and the term itself.
+
+  Elementwise equal to one-hot `max_utils.cross_entropy_with_logits` without
+  materializing a vocab-sized one-hot tensor.
+  """
+  logits_sum = jax.scipy.special.logsumexp(logits, axis=-1, keepdims=True)
+  log_softmax = logits - logits_sum
+  loss = -jnp.take_along_axis(log_softmax, jnp.expand_dims(labels, -1), axis=-1).squeeze(-1)
+  loss = loss.astype(jnp.float32)  # one-hot targets promote the product to fp32
+  log_z = jnp.squeeze(logits_sum, axis=-1)
+  total_z_loss = z_loss * jax.lax.square(log_z)
+  return loss + total_z_loss, total_z_loss
+
+
+def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train, head_path_keys=None, logits_dtype=None):
   """Computes cross-entropy loss with vocab tiling for NNX models.
 
   A `custom_vjp` runs the loss in
@@ -70,9 +84,13 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
     data: Dict with ``targets`` and ``targets_segmentation``.
     config: Model and training config.
     is_train: Whether the model is in training mode.
+    head_path_keys: Optional override of `_OUTPUT_HEAD_PATH_KEYS` for `nnx.split`;
+      m3 models pass a set that also covers their `lm_head` module.
+    logits_dtype: Optional dtype cast of each chunk's logits before CE; m3
+      passes float32 to match `cross_entropy_loss`'s fp32 log_softmax.
 
   Returns:
-    A tuple ``(total_loss, total_z_loss)``.
+    A tuple ``(total_loss, total_z_loss)``, both masked sums over chunks.
   """
   labels = data["targets"]
   segmentation = data["targets_segmentation"]
@@ -127,7 +145,12 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
   # rest (rngs) are passed through the custom_vjp but not differentiated. They go through
   # as primals rather than closure captures: capturing them leaks tracers across the
   # custom_vjp + lax.scan boundary, which fails for tied embeddings.
-  graphdef, head_params, other_params, rest = nnx.split(model, _is_output_head_param_path, nnx.Param, ...)
+  output_head_filter = (
+      _is_output_head_param_path
+      if head_path_keys is None
+      else functools.partial(_is_output_head_param_path, path_keys=tuple(head_path_keys))
+  )
+  graphdef, head_params, other_params, rest = nnx.split(model, output_head_filter, nnx.Param, ...)
 
   if config.vocab_tiling_ag_once:
     # all gather the output head over the embed-sharding axes; doing it before
@@ -146,6 +169,8 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
   def _logits_for_chunk(chunk_head_params, chunk_other_params, chunk_rest, hidden_chunk):
     local_model = nnx.merge(graphdef, chunk_head_params, chunk_other_params, chunk_rest, copy=True)
     chunk_logits = local_model.logits_from_hidden_states_for_vocab_tiling(hidden_chunk, deterministic, model_mode)
+    if logits_dtype is not None:
+      chunk_logits = chunk_logits.astype(logits_dtype)
     return _maybe_shard_with_name(chunk_logits, chunked_logits_spec)
 
   def _prepare_chunks(hidden_states, labels, segmentation):
@@ -181,9 +206,9 @@ def vocab_tiling_nnx_loss(model, hidden_states, data, config, is_train):
       input_segmentation_chunk,
   ):
     chunk_logits = _logits_for_chunk(input_head_params, input_other_params, input_rest, input_hidden_chunk)
-    one_hot_label_chunk = jax.nn.one_hot(input_label_chunk, config.vocab_size)
-    chunk_xent, chunk_z_loss = max_utils.cross_entropy_with_logits(
-        chunk_logits, one_hot_label_chunk, z_loss=config.z_loss_multiplier
+    # Integer labels avoid a vocab-sized one-hot chunk in the custom_vjp gradient.
+    chunk_xent, chunk_z_loss = cross_entropy_with_integer_labels(
+        chunk_logits, input_label_chunk, z_loss=config.z_loss_multiplier
     )
     mask = input_segmentation_chunk != 0
     masked_xent = jnp.sum(chunk_xent * mask)

@@ -14,6 +14,7 @@
 
 # model config for qwen3.8-flash-next (180B total / 6B active)
 
+# Legacy decoder alias; m3 path ignores it.
 decoder_block: "qwen3_next"
 
 # Core Architectural Parameters
@@ -87,3 +88,7 @@ mtp_loss_scaling_factor: 0.1
 use_m3_model: true
 param_scan_axis: 0
 enable_dropout: false
+
+# packing, num_vocab_tiling and remat_policy are deliberately not pinned:
+# train.sh CLI overrides are the runtime authority.
+qsa_attention_kernel: "flash"
