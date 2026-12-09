@@ -2833,6 +2833,13 @@ class Qwen3_8FlashNext(BaseModel):
   )
   split_ngram_parts: int = Field(128, description="Number of embedding shards for PLE.")
   ple_seed: int = Field(1234, description="Hash seed for PLE n-gram hashing.")
+  moe_gather_weights_in_shard_map: bool = Field(
+      False,
+      description=(
+          "m3 sharded MoE: pass expert weights into the expert shard_map still FSDP-sharded and all-gather them"
+          " inside, so their gradient is reduce-scattered instead of all-reduced from a replicated copy."
+      ),
+  )
   ple_routed_lookup: bool = Field(
       False,
       description=(

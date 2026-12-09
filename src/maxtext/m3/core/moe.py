@@ -327,6 +327,10 @@ class MoEExecutor:
   dropless_buffer_factor: float = -1.0
   use_ragged_sort: bool = False
   length: MeshAxes = None
+  # FSDP axes of the expert weights' `expert_embed` dim. When set, the weights enter the `shard_map` still
+  # sharded over them and are all-gathered inside, so the backward reduce-scatters their gradient instead of
+  # all-reducing a replicated copy (and the full-size gradient buffer is never materialized).
+  weight_fsdp: MeshAxes = None
 
   def __post_init__(self) -> None:
     _validate_dropless_buffer_factor(self.dropless_buffer_factor)
@@ -835,6 +839,7 @@ def moe_from_config(
 
   tokens_spec = sharding("moe_tokens", ("batch", "length", "embed"), TensorType.ACTIVATION)
   wi_spec = sharding("wi_0", ("experts", "expert_embed", "expert_mlp"), TensorType.WEIGHT)
+  weight_fsdp = wi_spec[1] if bool(getattr(config, "moe_gather_weights_in_shard_map", False)) else None
   return MoEExecutor(
       kind=kind,
       batch=tokens_spec[0],
@@ -845,6 +850,7 @@ def moe_from_config(
       dropless_buffer_factor=dbf,
       use_ragged_sort=use_ragged_sort,
       length=tokens_spec[1],
+      weight_fsdp=weight_fsdp,
   )
 
 
@@ -1410,6 +1416,13 @@ def _sharded_grouped(
   ep_axes = kernels.mesh_axis_names(experts_ax)
   tp_axes = kernels.mesh_axis_names(mlp_ax)
 
+  fsdp_names = tuple(
+      ax
+      for ax in kernels.mesh_axis_names(kernels.resolve_mesh_axes(mesh, executor.weight_fsdp))
+      if int(mesh.shape[ax]) > 1 and ax not in ep_axes and ax not in tp_axes
+  )
+  fsdp_ax: MeshAxes = None if not fsdp_names else (fsdp_names[0] if len(fsdp_names) == 1 else fsdp_names)
+
   if len(ep_axes) > 1:
     raise NotImplementedError(f"Expert sharding supports at most one mesh axis; got {ep_axes}.")
   if x.shape[0] % batch_shards != 0:
@@ -1424,7 +1437,8 @@ def _sharded_grouped(
     is_4d_fused = w_gu_global.ndim == 4
     if is_4d_fused:
       mlp_dim = w_gu_global.shape[3]
-      proj_specs: tuple[P, ...] = (P(experts_ax, None, None, mlp_ax), P(experts_ax, mlp_ax, None))
+      proj_specs: tuple[P, ...] = (P(experts_ax, fsdp_ax, None, mlp_ax), P(experts_ax, mlp_ax, fsdp_ax))
+      gather_dims: tuple[int, ...] = (1, 2)
     else:
       if tp_size > 1:
         raise ValueError(
@@ -1432,7 +1446,8 @@ def _sharded_grouped(
             "store gate_up_proj as 4D (num_experts, emb_dim, 2, moe_mlp_dim)."
         )
       mlp_dim = w_gu_global.shape[2] // 2
-      proj_specs = (P(experts_ax, None, None), P(experts_ax, mlp_ax, None))
+      proj_specs = (P(experts_ax, fsdp_ax, None), P(experts_ax, mlp_ax, fsdp_ax))
+      gather_dims = (1, 2)
     if w_dn_global.shape[1] != mlp_dim:
       raise ValueError(f"down_proj MLP dim ({w_dn_global.shape[1]}) must match gate_up MLP dim ({mlp_dim}).")
   else:
@@ -1443,7 +1458,8 @@ def _sharded_grouped(
       raise ValueError(
           f"Mismatched expert weight shapes: wi_0={wi_0_global.shape}, wi_1={wi_1_global.shape}, wo={wo_global.shape}."
       )
-    proj_specs = (P(experts_ax, None, mlp_ax), P(experts_ax, None, mlp_ax), P(experts_ax, mlp_ax, None))
+    proj_specs = (P(experts_ax, fsdp_ax, mlp_ax), P(experts_ax, fsdp_ax, mlp_ax), P(experts_ax, mlp_ax, fsdp_ax))
+    gather_dims = (1, 1, 2)
 
   if mlp_dim % tp_size != 0:
     raise ValueError(f"Expert MLP dim ({mlp_dim}) must be divisible by tensor parallelism size ({tp_size}).")
@@ -1472,6 +1488,10 @@ def _sharded_grouped(
     return (w_gu, w_dn)
 
   def per_device(x_sh: jax.Array, weights_sh: jax.Array, indices_sh: jax.Array, *proj_sh: jax.Array) -> jax.Array:
+    if fsdp_names:
+      proj_sh = tuple(
+          jax.lax.all_gather(w, fsdp_names, axis=d, tiled=True) for w, d in zip(proj_sh, gather_dims, strict=True)
+      )
     proj_tuple: tuple[jax.Array, ...] = tuple(proj_sh)
     local_projs = _slice_local_projections(proj_tuple)
 
