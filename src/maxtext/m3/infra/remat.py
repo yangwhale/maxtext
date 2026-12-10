@@ -170,9 +170,15 @@ def resolve_policy(config: Any) -> Remat | None:
   key = raw.lower()
   if key == "none":
     return None
-  on_device = tuple(getattr(config, "tensors_on_device", None) or getattr(config, "names_which_can_be_saved", None) or ())
+  # The config-level custom remat field `gdn_states` maps to the m3 GDN kernel's residual tag.
+  alias = {"gdn_states": "gdn_chunk_states"}
+  on_device = tuple(
+      alias.get(n, n)
+      for n in (getattr(config, "tensors_on_device", None) or getattr(config, "names_which_can_be_saved", None) or ())
+  )
   to_offload = tuple(
-      getattr(config, "tensors_to_offload", None) or getattr(config, "names_which_can_be_offloaded", None) or ()
+      alias.get(n, n)
+      for n in (getattr(config, "tensors_to_offload", None) or getattr(config, "names_which_can_be_offloaded", None) or ())
   )
   pol = remat_policy(
       key,
