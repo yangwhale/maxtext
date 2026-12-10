@@ -2912,6 +2912,8 @@ class Qwen3_8FlashNext(BaseModel):
           " every expert gets the same load; for measuring expert-parallel upper bounds only."
       ),
   )
+  moe_gmm_tile_m: int = Field(0, description="m3 MoE TPU gmm_v2 tile_m override (0 = kernel heuristic).")
+  moe_tgmm_tile_m: int = Field(0, description="m3 MoE TPU tgmm_v2 tile_m override (0 = kernel heuristic).")
   moe_lean_dispatch: bool = Field(
       False,
       description=(

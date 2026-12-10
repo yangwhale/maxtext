@@ -3008,6 +3008,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
       )
     self.mlp_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
     routed_impl = bool(getattr(c, "qwen_moe_routed_impl", False))
+    m3_moe.set_gmm_tile_m_override(int(getattr(c, "moe_gmm_tile_m", 0)), int(getattr(c, "moe_tgmm_tile_m", 0)))
     moe_executor = None if routed_impl else m3_moe.moe_from_config(c, sharding_obj)
     if routed_impl:
       pass
