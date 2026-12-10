@@ -403,7 +403,10 @@ def _init_state(shape: tuple[int, ...], state: jax.Array | None) -> jax.Array:
   return jnp.zeros(shape, jnp.float32) if state is None else state.astype(jnp.float32)
 
 
-def _block_doubling_unit_lower_inverse_impl(s_mat: jax.Array, chunk_size: int) -> jax.Array:
+_GDN_INVERSE_PRECISION = {"highest": jax.lax.Precision.HIGHEST, "high": jax.lax.Precision.HIGH}
+
+
+def _block_doubling_unit_lower_inverse_impl(s_mat: jax.Array, chunk_size: int, precision: str = "highest") -> jax.Array:
   """Computes the exact inverse of (I + s_mat) for strictly lower-triangular s_mat with MXU-friendly matmuls.
 
   Bottom-up block doubling: starting from 1x1 blocks (inverse = I), each level merges adjacent b x b diagonal
@@ -414,7 +417,7 @@ def _block_doubling_unit_lower_inverse_impl(s_mat: jax.Array, chunk_size: int) -
   (N^(2^j) can reach 1e7+ while the inverse stays O(1)). Costs 2 * ceil(log2(chunk_size)) matmuls per chunk and
   works for non-power-of-two chunk sizes.
   """
-  prec = jax.lax.Precision.HIGHEST
+  prec = _GDN_INVERSE_PRECISION[precision]
   ar = jnp.arange(chunk_size)
   inv = jnp.broadcast_to(jnp.eye(chunk_size, dtype=jnp.float32), s_mat.shape)
   b = 1
@@ -427,19 +430,19 @@ def _block_doubling_unit_lower_inverse_impl(s_mat: jax.Array, chunk_size: int) -
   return inv
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(1,))
-def _block_doubling_unit_lower_inverse_f32(s_mat: jax.Array, chunk_size: int) -> jax.Array:
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2))
+def _block_doubling_unit_lower_inverse_f32(s_mat: jax.Array, chunk_size: int, precision: str = "highest") -> jax.Array:
   """float32-only core of the block-doubling inverse with an analytical 2-matmul VJP."""
-  return _block_doubling_unit_lower_inverse_impl(s_mat, chunk_size)
+  return _block_doubling_unit_lower_inverse_impl(s_mat, chunk_size, precision)
 
 
-def _block_doubling_unit_lower_inverse_fwd(s_mat: jax.Array, chunk_size: int) -> tuple[jax.Array, jax.Array]:
-  inv = _block_doubling_unit_lower_inverse_impl(s_mat, chunk_size)
+def _block_doubling_unit_lower_inverse_fwd(s_mat, chunk_size, precision):
+  inv = _block_doubling_unit_lower_inverse_impl(s_mat, chunk_size, precision)
   return inv, inv
 
 
-def _block_doubling_unit_lower_inverse_bwd(chunk_size: int, inv: jax.Array, d_inv: jax.Array) -> tuple[jax.Array]:
-  prec = jax.lax.Precision.HIGHEST
+def _block_doubling_unit_lower_inverse_bwd(chunk_size, precision, inv, d_inv):
+  prec = _GDN_INVERSE_PRECISION[precision]
   inv_t = jnp.swapaxes(inv, -1, -2)
   d_s = -jnp.matmul(jnp.matmul(inv_t, d_inv, precision=prec), inv_t, precision=prec)
   mask = jnp.tril(jnp.ones((chunk_size, chunk_size), dtype=bool), k=-1)
@@ -452,14 +455,14 @@ _block_doubling_unit_lower_inverse_f32.defvjp(
 )
 
 
-def _block_doubling_unit_lower_inverse(s_mat: jax.Array, chunk_size: int) -> jax.Array:
+def _block_doubling_unit_lower_inverse(s_mat: jax.Array, chunk_size: int, precision: str = "highest") -> jax.Array:
   """Computes (I + s_mat)^-1 with an analytical 2-matmul VJP instead of differentiating through log2(C) stages.
 
-  The inverse is always computed in float32. Casting here (outside the custom_vjp) lets JAX's own
-  convert_element_type VJP return the cotangent in the caller's dtype, so bfloat16 inputs differentiate
-  correctly without threading a dtype residual through the custom rule.
+  The inverse is always computed in float32 (`precision`: `highest` = full float32 matmuls, `high` = three
+  bfloat16 passes). Casting here (outside the custom_vjp) lets JAX's own convert_element_type VJP return the
+  cotangent in the caller's dtype.
   """
-  return _block_doubling_unit_lower_inverse_f32(s_mat.astype(jnp.float32), chunk_size)
+  return _block_doubling_unit_lower_inverse_f32(s_mat.astype(jnp.float32), chunk_size, precision)
 
 
 _GDN_PRECISIONS = {
@@ -554,6 +557,7 @@ def jax_chunk_gated_delta_rule(
     init_seg: jax.Array | None = None,
     matmul_precision: str = "highest",
     two_phase: bool = False,
+    inverse_precision: str = "highest",
 ) -> tuple[jax.Array, jax.Array | None]:
   """Chunked Gated DeltaNet forward pass in float32 with sequence boundaries.
 
@@ -633,7 +637,7 @@ def jax_chunk_gated_delta_rule(
   g_fwd_factor = jnp.exp(g_cumsum) if m_in is None else jnp.exp(g_cumsum) * m_in
   rhs = jnp.concatenate([v_beta, k_beta * jnp.expand_dims(g_fwd_factor, -1)], axis=-1)
   if chunk_inverse == "block_doubling":
-    solved = jnp.matmul(_block_doubling_unit_lower_inverse(s_mat, chunk_size), rhs, precision=prec)
+    solved = jnp.matmul(_block_doubling_unit_lower_inverse(s_mat, chunk_size, inverse_precision), rhs, precision=prec)
   else:
     i_plus_s = jnp.eye(chunk_size, dtype=jnp.float32) + s_mat
     solved = jax.scipy.linalg.solve_triangular(i_plus_s, rhs, lower=True, unit_diagonal=True)
@@ -1150,10 +1154,12 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       kda_max_segments: int = 64,
       pallas_backward: bool = True,
       two_phase: bool = False,
+      inverse_precision: str = "highest",
       rngs: nnx.Rngs,
   ):
     sharding_obj = sharding or DefaultSharding()
     self.two_phase = two_phase
+    self.inverse_precision = inverse_precision
     if kernel not in ("jax", "pallas", "tokamax"):
       raise ValueError(f"Expected kernel in ('jax', 'pallas', 'tokamax'), got {kernel!r}.")
     self.kernel, self.sharding, self.kda_max_segments = kernel, sharding_obj, kda_max_segments
@@ -1303,6 +1309,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           init_seg=init_seg,
           matmul_precision=self.matmul_precision,
           two_phase=self.two_phase,
+          inverse_precision=self.inverse_precision,
       )
     core_normed = self.norm(core_attn_out, z).reshape(b, s, self.value_dim)
     out = checkpoint_name(self.out_proj(core_normed), "out_proj")
@@ -2776,6 +2783,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           kda_max_segments=int(getattr(c, "gdn_kda_max_segments", 64)),
           pallas_backward=bool(getattr(c, "gdn_pallas_backward", True)),
           two_phase=bool(getattr(c, "gdn_two_phase", False)),
+          inverse_precision=str(getattr(c, "gdn_inverse_precision", "highest")),
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(

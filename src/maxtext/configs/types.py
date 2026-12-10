@@ -2810,6 +2810,10 @@ class Qwen3_8FlashNext(BaseModel):
           " the compute dtype (no float32 copies of the residual are saved or re-read in the backward pass)."
       ),
   )
+  gdn_inverse_precision: Literal["highest", "high"] = Field(
+      "highest",
+      description="Qwen3.8 GDN: precision of the block-doubling (I + S)^-1 matmuls (highest: float32; high: 3 bf16 passes).",
+  )
   gdn_two_phase: bool = Field(
       False,
       description=(
