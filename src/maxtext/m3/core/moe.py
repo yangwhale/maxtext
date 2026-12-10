@@ -350,8 +350,8 @@ class MoEExecutor:
   # validity masks are dropped, slots are ordered expert-slot-major (`j * T + t`) so the combine reshape is a
   # free view, and the dispatch / combine row shuffles get gather-only VJPs (no scatter-add in the backward).
   lean_dispatch: bool = False
-  # lean_dispatch only: the down-projection grouped matmul writes its rows in the activation dtype (bfloat16)
-  # instead of float32; the weighted combine over the k slots still accumulates in float32.
+  # lean_dispatch / ring_ep: the down-projection grouped matmul writes its rows in the activation dtype
+  # (bfloat16) instead of float32; the weighted combine over the k slots still accumulates in float32.
   lean_bf16_expert_out: bool = False
   # Ring of experts (EP > 1, expert weights FSDP-sharded on the expert axis with the EP axis minor-most): the
   # tokens are all-gathered over the EP axis, each EP rank runs its own experts on the rows routed to them and
@@ -1318,6 +1318,7 @@ def _ring_ep_local(
     experts_per_shard: int,
     buffer_factor: float,
     combine_f32: bool,
+    bf16_expert_out: bool,
     fused: bool,
     matmul_fn: Callable[..., jax.Array],
     activation: Callable[[jax.Array], jax.Array],
@@ -1381,7 +1382,7 @@ def _ring_ep_local(
       matmul_fn=matmul_fn,
       activation=activation,
       swiglu_limit=swiglu_limit,
-      out_dtype=_COMBINE_DTYPE,
+      out_dtype=xs.dtype if bf16_expert_out else _COMBINE_DTYPE,
   )
   contrib = expert_out.astype(_COMBINE_DTYPE) * rows_w.astype(_COMBINE_DTYPE)[:, None]
   out_all = jnp.zeros((ep_size * num_tokens, d_dim), _COMBINE_DTYPE).at[rows_tok].add(contrib)
@@ -1825,6 +1826,7 @@ def _sharded_grouped(
           experts_per_shard=ring_experts_per_shard,
           buffer_factor=executor.ring_buffer_factor,
           combine_f32=executor.ring_combine_f32,
+          bf16_expert_out=executor.lean_bf16_expert_out,
           fused=fused,
           matmul_fn=matmul_fn,
           activation=activation,
