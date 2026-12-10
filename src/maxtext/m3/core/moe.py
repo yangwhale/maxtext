@@ -1314,31 +1314,70 @@ def _gather_rows_f32_bwd_bwd(num_rows, res, g):
 _gather_rows_f32_bwd.defvjp(_gather_rows_f32_bwd_fwd, _gather_rows_f32_bwd_bwd)
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(5, 6, 7))
-def _ring_dispatch_rows(flat_x, rows_tok, inv_order, inv_perm, cnt_t, ep_axis, num_tokens, is_tpu):
-  """x_all = all_gather(flat_x over EP); returns x_all[rows_tok]. The VJP sends the row gradients back to their
-  source devices with a ragged all-to-all and sums each token's k slots there (no scatter-add, no reduce-scatter)."""
+
+
+def _ring_window_exchange(operand, base, cap, cnt_all, start_all, ep_axis, out_len, is_tpu):
+  """Returns rows [base, base + cap) of this owner's peer-concatenated buffer to their source devices.
+
+  `operand` holds those `cap` rows in peer-segment order. Peer p's segment has cnt_all[p, me] rows starting at
+  sum_{q<p} cnt_all[q, me]; on the source they land at start_all[p, me] + (position within the segment), i.e. in
+  the source's own (owner, local expert) sort order. Rows outside the window are left zero in the [out_len, D]
+  result.
+  """
+  ep_size = cnt_all.shape[0]
+  d_dim = operand.shape[-1]
+  me = jax.lax.axis_index(ep_axis)
+  n_p = cnt_all[:, me]
+  seg_s = jnp.cumsum(n_p) - n_p
+  lo = jnp.maximum(seg_s, base)
+  hi = jnp.minimum(seg_s + n_p, base + cap)
+  send_sz = jnp.maximum(hi - lo, 0).astype(jnp.int32)
+  in_off = jnp.clip(lo - base, 0, cap).astype(jnp.int32)
+  out_off = (start_all[:, me] + jnp.clip(lo - seg_s, 0, n_p)).astype(jnp.int32)
+  my_start = (jnp.cumsum(cnt_all, axis=0) - cnt_all)[me]  # [EP(owner)]
+  my_n = cnt_all[me]
+  r_lo = jnp.maximum(my_start, base)
+  r_hi = jnp.minimum(my_start + my_n, base + cap)
+  recv_sz = jnp.maximum(r_hi - r_lo, 0).astype(jnp.int32)
+  if is_tpu:
+    return jax.lax.ragged_all_to_all(
+        operand, jnp.zeros((out_len, d_dim), operand.dtype), in_off, send_sz, out_off, recv_sz, axis_name=ep_axis
+    )
+  # CPU: padded all-to-all, then place the received rows.
+  col = jnp.arange(cap, dtype=jnp.int32)[None, :]
+  staged = jnp.where(
+      (col < send_sz[:, None])[:, :, None], operand[jnp.clip(in_off[:, None] + col, 0, cap - 1)], 0
+  ).astype(operand.dtype)
+  recvd = jax.lax.all_to_all(staged, ep_axis, split_axis=0, concat_axis=0)  # [EP(owner), cap, D]
+  off_from = jax.lax.all_to_all(out_off, ep_axis, split_axis=0, concat_axis=0)
+  dst = jnp.where(col < recv_sz[:, None], off_from[:, None] + col, out_len)
+  return jnp.zeros((out_len, d_dim), operand.dtype).at[dst.reshape(-1)].set(recvd.reshape(-1, d_dim), mode="drop")
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10))
+def _ring_dispatch_window(flat_x, rows_tok, inv_order, inv_perm, cnt_all, start_all, base, cap, ep_axis, num_tokens, is_tpu):
+  """x_all[rows_tok] for one window; the VJP returns the row gradients to their sources and sums the k slots."""
   x_all = jax.lax.all_gather(flat_x, ep_axis, axis=0, tiled=True)
   return x_all[rows_tok]
 
 
-def _ring_dispatch_rows_fwd(flat_x, rows_tok, inv_order, inv_perm, cnt_t, ep_axis, num_tokens, is_tpu):
-  out = _ring_dispatch_rows(flat_x, rows_tok, inv_order, inv_perm, cnt_t, ep_axis, num_tokens, is_tpu)
-  return out, (inv_order, inv_perm, cnt_t)
+def _ring_dispatch_window_fwd(flat_x, rows_tok, inv_order, inv_perm, cnt_all, start_all, base, cap, ep_axis, num_tokens,
+                              is_tpu):
+  out = _ring_dispatch_window(flat_x, rows_tok, inv_order, inv_perm, cnt_all, start_all, base, cap, ep_axis,
+                              num_tokens, is_tpu)
+  return out, (inv_order, inv_perm, cnt_all, start_all)
 
 
-def _ring_dispatch_rows_bwd(ep_axis, num_tokens, is_tpu, res, g):
-  inv_order, inv_perm, cnt_t = res
+def _ring_dispatch_window_bwd(base, cap, ep_axis, num_tokens, is_tpu, res, g):
+  inv_order, inv_perm, cnt_all, start_all = res
   num_slots = inv_perm.shape[0]
   top_k = num_slots // num_tokens
-  me = jax.lax.axis_index(ep_axis)
-  g_seg = g[inv_order]
-  back = _ep_ragged_exchange(g_seg, num_slots, cnt_t, me, ep_axis, is_tpu=is_tpu)  # source perm order
+  back = _ring_window_exchange(g[inv_order], base, cap, cnt_all, start_all, ep_axis, num_slots, is_tpu)
   g_slots = jnp.reshape(back[inv_perm].astype(jnp.float32), (top_k, num_tokens, g.shape[-1]))
-  return jnp.sum(g_slots, axis=0).astype(g.dtype), None, None, None, None
+  return jnp.sum(g_slots, axis=0).astype(g.dtype), None, None, None, None, None
 
 
-_ring_dispatch_rows.defvjp(_ring_dispatch_rows_fwd, _ring_dispatch_rows_bwd)
+_ring_dispatch_window.defvjp(_ring_dispatch_window_fwd, _ring_dispatch_window_bwd)
 
 
 def _ring_ep_local(
@@ -1411,13 +1450,42 @@ def _ring_ep_local(
   group_sizes = jnp.bincount(key_r, length=e_loc + 1)[:e_loc].astype(jnp.int32)
 
   if return_a2a:
-    # Peer-segment position of each sorted row (inverse of `order`), and the return counts [owner, peer].
-    inv_order = jnp.zeros((cap,), jnp.int32).at[order].set(jnp.arange(cap, dtype=jnp.int32))
+    # Dropless: the rows routed to this rank are taken in windows of `cap` rows over the peer-concatenated
+    # buffer; the second window runs only when some rank of the EP group overflows the first (lax.cond, same
+    # predicate on every rank of the group). More than two windows' worth yields NaN.
     inv_perm = jnp.zeros((num_slots,), jnp.int32).at[perm].set(jnp.arange(num_slots, dtype=jnp.int32))
-    cnt_t = jnp.transpose(cnt_all)
-    xs = _ring_dispatch_rows(flat_x, rows_tok, inv_order, inv_perm, cnt_t, ep_axis, num_tokens, is_tpu)
-  else:
-    xs = _gather_rows_f32_bwd(x_all, rows_tok, ep_size * num_tokens)
+    max_total = jax.lax.pmax(total, ep_axis)
+
+    def _window(base: int) -> jax.Array:
+      rr = base + jnp.arange(cap, dtype=jnp.int32)
+      pr = jnp.minimum(jnp.searchsorted(cum, rr, side="right", method="compare_all"), ep_size - 1).astype(jnp.int32)
+      vr = rr < total
+      sr = jnp.where(vr, st_p[pr] + (rr - (cum[pr] - n_p[pr])), 0)
+      kr = jnp.where(vr, loc_all[pr, sr], e_loc)
+      tr = jnp.where(vr, pr * num_tokens + tok_all[pr, sr], 0)
+      od = jnp.argsort(kr, stable=True).astype(jnp.int32)
+      inv_od = jnp.zeros((cap,), jnp.int32).at[od].set(jnp.arange(cap, dtype=jnp.int32))
+      gs = jnp.bincount(kr, length=e_loc + 1)[:e_loc].astype(jnp.int32)
+      xw = _ring_dispatch_window(flat_x, tr[od], inv_od, inv_perm, cnt_all, start_all, base, cap, ep_axis,
+                                 num_tokens, is_tpu)
+      yw = _run_local_expert_mlp(
+          xw,
+          local_projs,
+          gs,
+          fused=fused,
+          matmul_fn=matmul_fn,
+          activation=activation,
+          swiglu_limit=swiglu_limit,
+          out_dtype=xw.dtype if bf16_expert_out else _COMBINE_DTYPE,
+      )
+      return _ring_window_exchange(yw[inv_od], base, cap, cnt_all, start_all, ep_axis, num_slots, is_tpu)
+
+    back = _window(0)
+    back = back + jax.lax.cond(max_total > cap, lambda: _window(cap), lambda: jnp.zeros_like(back))
+    out = _lean_combine_rows(back, w_km, perm, inv_perm, num_tokens)
+    return jnp.where(max_total > 2 * cap, jnp.full((), jnp.nan, out.dtype), out)
+
+  xs = _gather_rows_f32_bwd(x_all, rows_tok, ep_size * num_tokens)
   expert_out = _run_local_expert_mlp(
       xs,
       local_projs,
@@ -1428,13 +1496,6 @@ def _ring_ep_local(
       swiglu_limit=swiglu_limit,
       out_dtype=xs.dtype if bf16_expert_out else _COMBINE_DTYPE,
   )
-  if return_a2a:
-    me_ = jax.lax.axis_index(ep_axis)
-    y_seg = expert_out[inv_order]
-    back = _ep_ragged_exchange(y_seg, num_slots, cnt_t, me_, ep_axis, is_tpu=is_tpu)  # this device's perm order
-    out = _lean_combine_rows(back, w_km, perm, inv_perm, num_tokens)
-    overflow = jax.lax.pmax(total, ep_axis) > cap
-    return jnp.where(overflow, jnp.full((), jnp.nan, out.dtype), out)
   contrib = expert_out.astype(_COMBINE_DTYPE) * rows_w.astype(_COMBINE_DTYPE)[:, None]
   out_all = jnp.zeros((ep_size * num_tokens, d_dim), _COMBINE_DTYPE).at[rows_tok].add(contrib)
   if not combine_f32:
