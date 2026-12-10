@@ -60,62 +60,86 @@ def layout(e: int, k: int, r: int) -> tuple[int, int, int]:
   return big, inj_off, ws
 
 
-def _rnd(v: jax.Array, dt: Any) -> jax.Array:
-  """Rounds a float32 value to `dt` and back (mirrors an op whose result is stored in `dt`)."""
-  return v.astype(dt).astype(_F32)
-
-
 def _dot(a, b, ca: int, cb: int, precision):
   return jax.lax.dot_general(a, b, (((ca,), (cb,)), ((), ())), precision=precision, preferred_element_type=_F32)
 
 
 def _down(z: jax.Array, k: int, dt: Any) -> jax.Array:
-  zk = _rnd(z.astype(_F32) / k, dt)
+  zk = z.astype(_F32) / k
   return (zk * jax.nn.sigmoid(zk)).astype(dt)
 
 
-def _stream(x_ref, g_ref, i: int, e: int, eps: float, xdt: Any):
-  sl = slice(i * e, (i + 1) * e)
-  xs = x_ref[:, sl].astype(_F32)
-  rstd = jax.lax.rsqrt(jnp.mean(xs * xs, axis=-1, keepdims=True) + eps)
-  normed = (xs * rstd * g_ref[:, sl]).astype(xdt)
-  return normed, sl
+# The kernels below work on [rb rows, cw lanes] pieces in statically unrolled loops so each elementwise chain stays
+# (mostly) in vector registers; whole-[rows, e] array expressions make Mosaic spill every intermediate to VMEM.
 
 
-def _fwd_kernel(x_ref, g_ref, wc_ref, wu_ref, mixed_ref, z_ref, inj_ref, n_scr, *, k, e, eps, dt, xdt, ws, prec):
-  for i in range(k):
-    normed, sl = _stream(x_ref, g_ref, i, e, eps, xdt)
-    n_scr[:, sl] = normed.astype(dt)
+def _rstd(x_ref, rows, col0: int, e: int, eps: float):
+  """Per-row rsqrt(mean(x^2) + eps) over x_ref[rows, col0:col0 + e], accumulated in 128-lane pieces."""
+  ps, step = None, _lane_step(e)
+  for c in range(0, e, step):
+    xc = x_ref[rows, col0 + c : col0 + c + step].astype(_F32)
+    ps = xc * xc if ps is None else ps + xc * xc
+  return jax.lax.rsqrt(jnp.sum(ps, axis=-1, keepdims=True) / e + eps)
+
+
+def _lane_step(w: int) -> int:
+  """Width of the lane pieces partial sums are accumulated in (128, or all of w when it is not a multiple)."""
+  return LANES if w % LANES == 0 else w
+
+
+def _row_blocks(tb: int, rb: int):
+  return [slice(r, r + rb) for r in range(0, tb, rb)]
+
+
+def _norm_all(n_scr, x_ref, g_ref, *, k, e, eps, cw, rb, xdt, dt):
+  for rows in _row_blocks(n_scr.shape[0], rb):
+    for i in range(k):
+      r = _rstd(x_ref, rows, i * e, e, eps)
+      for c in range(0, e, cw):
+        sl = slice(i * e + c, i * e + c + cw)
+        n_scr[rows, sl] = (x_ref[rows, sl].astype(_F32) * r * g_ref[:, sl]).astype(xdt).astype(dt)
+
+
+def _fwd_kernel(
+    x_ref, g_ref, wc_ref, wu_ref, mixed_ref, z_ref, inj_ref, n_scr, *, k, e, eps, dt, xdt, ws, prec, cw, rb
+):
+  _norm_all(n_scr, x_ref, g_ref, k=k, e=e, eps=eps, cw=cw, rb=rb, xdt=xdt, dt=dt)
   z = _dot(n_scr[...], wc_ref[...], 1, 0, prec).astype(dt)
   z_ref[...] = z
   down = _down(z, k, dt)
-  acc = None
-  for i in range(k):
-    sl = slice(i * e, (i + 1) * e)
-    up = jax.nn.sigmoid(_rnd(_dot(down, wu_ref[:, sl], 1, 0, prec), dt)).astype(dt)
-    prod = (up * n_scr[:, sl].astype(dt)).astype(_F32)
-    acc = prod if acc is None else acc + prod
-  mixed_ref[...] = (acc / k).astype(dt).astype(xdt)
+  for rows in _row_blocks(n_scr.shape[0], rb):
+    d_r = down[rows]
+    for c in range(0, e, cw):
+      acc = None
+      for i in range(k):
+        sl = slice(i * e + c, i * e + c + cw)
+        up = jax.nn.sigmoid(_dot(d_r, wu_ref[:, sl], 1, 0, prec)).astype(dt)
+        prod = (up * n_scr[rows, sl]).astype(_F32)
+        acc = prod if acc is None else acc + prod
+      mixed_ref[rows, c : c + cw] = (acc / k).astype(xdt)
   zw = z[:, ws : ws + LANES].astype(_F32)
-  inj_ref[...] = (2.0 * jax.nn.sigmoid(_rnd(zw / k, dt))).astype(dt).astype(xdt)
+  inj_ref[...] = (2.0 * jax.nn.sigmoid(zw / k)).astype(xdt)
 
 
-def _bwd1_kernel(x_ref, dm_ref, z_ref, dinj_ref, g_ref, wu_ref, dzc_ref, *, k, e, eps, dt, xdt, ws, inj, prec):
+def _bwd1_kernel(
+    x_ref, dm_ref, z_ref, dinj_ref, g_ref, wu_ref, wut_ref, dzc_ref, n_scr, *, k, e, eps, dt, xdt, ws, inj, prec, cw, rb
+):
+  _norm_all(n_scr, x_ref, g_ref, k=k, e=e, eps=eps, cw=cw, rb=rb, xdt=xdt, dt=dt)
   zq = z_ref[...]
   down = _down(zq, k, dt)
-  dm = dm_ref[...].astype(_F32) / k
-  dd = None
-  for i in range(k):
-    normed, sl = _stream(x_ref, g_ref, i, e, eps, xdt)
-    w = wu_ref[:, sl]
-    up = jax.nn.sigmoid(_rnd(_dot(down, w, 1, 0, prec), dt))
-    up = _rnd(up, dt)
-    dzu = (dm * normed.astype(_F32) * up * (1.0 - up)).astype(dt)
-    part = _dot(dzu, w, 1, 1, prec)
-    dd = part if dd is None else dd + part
+  for rows in _row_blocks(n_scr.shape[0], rb):
+    d_r = down[rows]
+    for c in range(0, e, cw):
+      dm = dm_ref[rows, c : c + cw].astype(_F32) / k
+      for i in range(k):
+        sl = slice(i * e + c, i * e + c + cw)
+        up = jax.nn.sigmoid(_dot(d_r, wu_ref[:, sl], 1, 0, prec)).astype(dt).astype(_F32)
+        # d(z_up) overwrites normed in place: each piece of normed is used only here.
+        n_scr[rows, sl] = (dm * n_scr[rows, sl].astype(_F32) * up * (1.0 - up)).astype(dt)
+  dd = _dot(n_scr[...], wut_ref[...], 1, 0, prec)
   zf = zq.astype(_F32) / k
   sz = jax.nn.sigmoid(zf)
-  dzd = _rnd(dd, dt) * sz * (1.0 + zf * (1.0 - sz)) / k
+  dzd = dd.astype(dt).astype(_F32) * sz * (1.0 + zf * (1.0 - sz)) / k
   if ws > 0:
     dzc_ref[:, :ws] = dzd[:, :ws].astype(dt)
   zw, dw = zf[:, ws:], dzd[:, ws:]
@@ -126,31 +150,51 @@ def _bwd1_kernel(x_ref, dm_ref, z_ref, dinj_ref, g_ref, wu_ref, dzc_ref, *, k, e
 
 
 def _bwd2_kernel(
-    x_ref, dm_ref, z_ref, dzc_ref, g_ref, wc_ref, wu_ref, dx_ref, dwu_ref, dwc_ref, dg_ref, *, k, eps, dt, xdt, prec
+    x_ref, dm_ref, z_ref, dzc_ref, g_ref, wct_ref, wu_ref, dx_ref, dwu_ref, dwct_ref, dg_ref,
+    dxh_scr, n_scr, dz_scr, *, k, e, eps, dt, xdt, prec, cw, rb,
 ):
   @pl.when(pl.program_id(1) == 0)
   def _():
     dwu_ref[...] = jnp.zeros_like(dwu_ref)
-    dwc_ref[...] = jnp.zeros_like(dwc_ref)
+    dwct_ref[...] = jnp.zeros_like(dwct_ref)
     dg_ref[...] = jnp.zeros_like(dg_ref)
 
-  xs = x_ref[...].astype(_F32)
-  rstd = jax.lax.rsqrt(jnp.mean(xs * xs, axis=-1, keepdims=True) + eps)
-  xh = xs * rstd
-  g = g_ref[...]
-  normed = (xh * g).astype(xdt).astype(dt)
+  tb = x_ref.shape[0]
+  blocks = _row_blocks(tb, rb)
+  rstd = [_rstd(x_ref, rows, 0, e, eps) for rows in blocks]
   down = _down(z_ref[...], k, dt)
-  up = _rnd(jax.nn.sigmoid(_rnd(_dot(down, wu_ref[...], 1, 0, prec), dt)), dt)
-  dm = dm_ref[...].astype(_F32) / k
-  dzu = (dm * normed.astype(_F32) * up * (1.0 - up)).astype(dt)
-  dwu_ref[...] += _dot(down, dzu, 0, 0, prec)
   dzc = dzc_ref[...]
-  dwc_ref[...] += _dot(normed, dzc, 0, 0, prec)
-  dlin = _rnd(_dot(dzc, wc_ref[...], 1, 1, prec), dt)
-  dn = (dm * up + dlin).astype(xdt).astype(_F32)
-  dg_ref[...] += jnp.sum(dn * xh, axis=0, keepdims=True)
-  dxh = dn * g
-  dx_ref[...] = (rstd * (dxh - xh * jnp.mean(dxh * xh, axis=-1, keepdims=True))).astype(xdt)
+  down_t, dzc_t = down.T, dzc.T  # [R, tb]: the token-contracting weight-gradient matmuls take them untransposed
+  ps = [None] * len(blocks)
+  for c in range(0, e, cw):
+    sl = slice(c, c + cw)
+    g = g_ref[:, sl]
+    dgp = None
+    for b, rows in enumerate(blocks):
+      xh = x_ref[rows, sl].astype(_F32) * rstd[b]
+      n = (xh * g).astype(xdt).astype(dt)
+      up = jax.nn.sigmoid(_dot(down[rows], wu_ref[:, sl], 1, 0, prec)).astype(dt).astype(_F32)
+      dm = dm_ref[rows, sl].astype(_F32) / k
+      n_scr[rows, :] = n
+      dz_scr[rows, :] = (dm * n.astype(_F32) * up * (1.0 - up)).astype(dt)
+      dn = dm * up + _dot(dzc[rows], wct_ref[:, sl], 1, 0, prec)
+      part = jnp.sum(dn * xh, axis=0, keepdims=True)
+      dgp = part if dgp is None else dgp + part
+      dxh = dn * g
+      dxh_scr[rows, sl] = dxh
+      step = _lane_step(cw)
+      for q in range(0, cw, step):
+        t_ = dxh[:, q : q + step] * xh[:, q : q + step]
+        ps[b] = t_ if ps[b] is None else ps[b] + t_
+    dg_ref[:, sl] += dgp
+    dwu_ref[:, sl] += _dot(down_t, dz_scr[...], 1, 0, prec)
+    dwct_ref[:, sl] += _dot(dzc_t, n_scr[...], 1, 0, prec)
+  for b, rows in enumerate(blocks):
+    m = jnp.sum(ps[b], axis=-1, keepdims=True) / e
+    for c in range(0, e, cw):
+      sl = slice(c, c + cw)
+      xh = x_ref[rows, sl].astype(_F32) * rstd[b]
+      dx_ref[rows, sl] = (rstd[b] * (dxh_scr[rows, sl] - xh * m)).astype(xdt)
 
 
 def _cp(sem, vmem_mb):
@@ -172,14 +216,15 @@ def _pick_tb(t: int, want: int) -> int:
   return tb
 
 
-def fwd_local(x2, g, wc, wu, *, k, e, eps, dt, tb, interpret):
+def fwd_local(x2, g, wc, wu, *, k, e, eps, dt, tb, interpret, cw=None):
   """x2 [T, k*e] -> mixed [T, e], z [T, R], inj window [T, 128]."""
   t, h = x2.shape
   big = wc.shape[1]
   ws = max(big - LANES, 0)
   xdt = x2.dtype
+  cw = cw or _cw(e, FWD_CW)
   prec = jax.lax.Precision.HIGHEST if jnp.dtype(dt) == jnp.float32 else None
-  kern = functools.partial(_fwd_kernel, k=k, e=e, eps=eps, dt=dt, xdt=xdt, ws=ws, prec=prec)
+  kern = functools.partial(_fwd_kernel, k=k, e=e, eps=eps, dt=dt, xdt=xdt, ws=ws, prec=prec, cw=cw, rb=min(tb, FWD_RB))
   tok = lambda w: pl.BlockSpec((tb, w), lambda i: (i, 0))
   return pl.pallas_call(
       kern,
@@ -200,32 +245,54 @@ def fwd_local(x2, g, wc, wu, *, k, e, eps, dt, tb, interpret):
   )(x2, g, wc, wu)
 
 
-def bwd_local(x2, z, dm, dinj, g, wc, wu, *, k, e, eps, dt, inj, tb1, tb2, interpret):
+def _cw(e: int, want: int) -> int:
+  """Chunk width: `want` if it divides e (lane-aligned), else e."""
+  return want if e % want == 0 else e
+
+
+# Tuned with the static LLO bundle count of the kernels at 24576 tokens / device, emb 2560, rank 320 (tpu7x).
+# Static LLO bundle counts (tpu7x, 24576 tokens / device): forward 11.6K per 256-token step, backward pass 1 12.8K
+# per 256-token step, pass 2 13.6K per 512-token step and stream -- 4.97M bundles per call in total, against 6.19M
+# for whole-array expressions at 128 / 128 / 256 tokens. Row sub-blocks below the token block (rb < tb) were slower.
+FWD_CW, BWD1_CW, BWD2_CW = 256, 256, 512
+FWD_RB, BWD1_RB, BWD2_RB = 256, 256, 512
+
+
+def bwd_local(x2, z, dm, dinj, g, wc, wu, *, k, e, eps, dt, inj, tb1, tb2, interpret, cw1=None, cw2=None):
   """Returns dx [T, k*e] and per-device float32 partial gradients d(wc) [H, R], d(wu) [R, H], d(g) [1, H]."""
   t, h = x2.shape
   big = wc.shape[1]
   ws = max(big - LANES, 0)
   xdt = x2.dtype
+  cw1 = cw1 or _cw(e, BWD1_CW)
+  cw2 = cw2 or _cw(e, BWD2_CW)
   prec = jax.lax.Precision.HIGHEST if jnp.dtype(dt) == jnp.float32 else None
+  wut, wct = wu.T, wc.T  # both [R, H] / [H, R] -> natural (non-transposed) matmul operands in the kernels
   tok = lambda w: pl.BlockSpec((tb1, w), lambda i: (i, 0))
   dzc = pl.pallas_call(
-      functools.partial(_bwd1_kernel, k=k, e=e, eps=eps, dt=dt, xdt=xdt, ws=ws, inj=inj, prec=prec),
+      functools.partial(
+          _bwd1_kernel, k=k, e=e, eps=eps, dt=dt, xdt=xdt, ws=ws, inj=inj, prec=prec, cw=cw1, rb=min(tb1, BWD1_RB)
+      ),
       grid=(t // tb1,),
-      in_specs=[tok(h), tok(e), tok(big), tok(LANES), _resident((1, h), interpret), _resident((big, h), interpret)],
+      in_specs=[
+          tok(h), tok(e), tok(big), tok(LANES),
+          _resident((1, h), interpret), _resident((big, h), interpret), _resident((h, big), interpret),
+      ],
       out_specs=tok(big),
       out_shape=jax.ShapeDtypeStruct((t, big), dt),
-      compiler_params=_cp(("parallel",), 48),
+      scratch_shapes=[pltpu.VMEM((tb1, h), dt)],
+      compiler_params=_cp(("parallel",), 56),
       cost_estimate=pl.CostEstimate(
           flops=4 * t * h * big, transcendentals=t * (h + 2 * big), bytes_accessed=2 * t * (h + e + 2 * big + LANES)
       ),
       interpret=interpret,
-  )(x2, dm, z, dinj, g, wu)
+  )(x2, dm, z, dinj, g, wu, wut)
 
   # Grid (stream, token block): the stream's weight slices and the float32 accumulators stay put while the token
   # blocks stream through.
   n_t = t // tb2
-  return pl.pallas_call(
-      functools.partial(_bwd2_kernel, k=k, eps=eps, dt=dt, xdt=xdt, prec=prec),
+  dx, dwu, dwct, dg = pl.pallas_call(
+      functools.partial(_bwd2_kernel, k=k, e=e, eps=eps, dt=dt, xdt=xdt, prec=prec, cw=cw2, rb=min(tb2, BWD2_RB)),
       grid=(k, n_t),
       in_specs=[
           pl.BlockSpec((tb2, e), lambda i, j: (j, i)),
@@ -233,27 +300,29 @@ def bwd_local(x2, z, dm, dinj, g, wc, wu, *, k, e, eps, dt, inj, tb1, tb2, inter
           pl.BlockSpec((tb2, big), lambda i, j: (j, 0)),
           pl.BlockSpec((tb2, big), lambda i, j: (j, 0)),
           pl.BlockSpec((1, e), lambda i, j: (0, i)),
-          pl.BlockSpec((e, big), lambda i, j: (i, 0)),
+          pl.BlockSpec((big, e), lambda i, j: (0, i)),
           pl.BlockSpec((big, e), lambda i, j: (0, i)),
       ],
       out_specs=[
           pl.BlockSpec((tb2, e), lambda i, j: (j, i)),
           pl.BlockSpec((big, e), lambda i, j: (0, i)),
-          pl.BlockSpec((e, big), lambda i, j: (i, 0)),
+          pl.BlockSpec((big, e), lambda i, j: (0, i)),
           pl.BlockSpec((1, e), lambda i, j: (0, i)),
       ],
       out_shape=[
           jax.ShapeDtypeStruct((t, h), xdt),
           jax.ShapeDtypeStruct((big, h), _F32),
-          jax.ShapeDtypeStruct((h, big), _F32),
+          jax.ShapeDtypeStruct((big, h), _F32),
           jax.ShapeDtypeStruct((1, h), _F32),
       ],
-      compiler_params=_cp(("arbitrary", "arbitrary"), 48),
+      scratch_shapes=[pltpu.VMEM((tb2, e), _F32), pltpu.VMEM((tb2, cw2), dt), pltpu.VMEM((tb2, cw2), dt)],
+      compiler_params=_cp(("arbitrary", "arbitrary"), 56),
       cost_estimate=pl.CostEstimate(
           flops=8 * t * h * big, transcendentals=t * h, bytes_accessed=2 * t * (2 * h + k * (e + 2 * big))
       ),
       interpret=interpret,
-  )(x2, dm, z, dzc, g, wc, wu)
+  )(x2, dm, z, dzc, g, wct, wu)
+  return dx, dwu, dwct.T, dg
 
 
 # ---- custom VJP over the global (GSPMD) arrays; kernels run per device under shard_map ----------------------------
@@ -287,7 +356,7 @@ def _flat_pad(a, tb):
 def _tbs(t: int) -> tuple[int, int, int]:
   """Token block sizes (forward, backward pass 1, backward pass 2) and the padded token count."""
   tp = _round_up(t, 8)
-  return _pick_tb(tp, 128), _pick_tb(tp, 128), _pick_tb(tp, 256)
+  return _pick_tb(tp, 256), _pick_tb(tp, 256), _pick_tb(tp, 512)
 
 
 def _run_fwd(cfg, x, g, wc, wu):

@@ -297,6 +297,35 @@ class Qwen3_8HyperConnectionTest(absltest.TestCase):
 
 
 @pytest.mark.cpu_only
+class Qwen3_8GDNConvBoundaryTest(absltest.TestCase):
+  """gdn_conv_boundary_elementwise computes the same segmented conv (outputs and grads)."""
+
+  def test_boundary_elementwise_matches_einsum(self):
+    from maxtext.m3.models.qwen3_8_flash_next import gdn_boundary  # pylint: disable=g-import-not-at-top
+
+    b, s, c, k = 2, 48, 64, 4
+    keys = jax.random.split(jax.random.key(0), 3)
+    x = jax.random.normal(keys[0], (b, s, c)).astype(jnp.bfloat16)
+    w = 0.5 * jax.random.normal(keys[1], (k, 1, c), jnp.float32)
+    seg = jnp.concatenate(
+        [jnp.full((b, 10), 1), jnp.full((b, 5), 2), jnp.full((b, 25), 3), jnp.full((b, 8), 0)], axis=1
+    ).astype(jnp.int32)
+    ct = jax.random.normal(keys[2], (b, s, c), jnp.float32)
+
+    def loss(x, w, elementwise):
+      out = gdn_boundary.segmented_causal_depthwise_conv1d(
+          x, w, seg, k, dtype=jnp.float32, boundary_elementwise=elementwise
+      )
+      return jnp.sum(out * ct), out
+
+    (_, ref_out), ref_g = jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(x, w, False)
+    (_, new_out), new_g = jax.value_and_grad(loss, argnums=(0, 1), has_aux=True)(x, w, True)
+    np.testing.assert_allclose(np.asarray(new_out), np.asarray(ref_out), rtol=1e-6, atol=1e-6)
+    for a, r in zip(new_g, ref_g):
+      _assert_allclose_to_scale(np.asarray(a, np.float32), np.asarray(r, np.float32), rtol=1e-5)
+
+
+@pytest.mark.cpu_only
 class Qwen3_8GDNTest(absltest.TestCase):
   """Tests Qwen3.8 GDN layer and recurrence kernels against PyTorch reference."""
 
