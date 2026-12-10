@@ -1095,15 +1095,21 @@ def tokamax_gdn_chunk_gated_delta_rule_m3(
     two_pass_bf16: bool = False,
     sharding: Sharding | None = None,
     implementation: str | None = None,
+    chain_precision: str = "highest",
+    mini_batch: int | None = None,
 ) -> jax.Array:
   """Chunked GDN through the vendored Tokamax `gated_delta_net` Mosaic kernels (forward and custom backward).
 
   The op takes GQA natively (value head i reads key head i // (h // h_k)), packed `segment_ids` with the same
   semantics as `gdn_boundary` (an id change starts a document, `<= 0` is padding that freezes the state, so a
   document continues across an inner padding run), `beta` as pre-sigmoid logits and `g` as the float32 log-decay.
-  `matmul_precision='highest'` feeds float32 q/k/v (as the JAX path); otherwise bfloat16.
+  `matmul_precision='highest'` feeds float32 q/k/v (as the JAX path); otherwise bfloat16. `chain_precision` is the
+  Mosaic precision of the serial state-chain matmuls (process-wide, `vgdn_tokamax_kda_chain_precision`);
+  `mini_batch` the value heads per kernel step (None: the kernel heuristic).
   """
   from maxtext.kernels.attention import tokamax_gdn  # pylint: disable=import-outside-toplevel
+
+  tokamax_gdn.set_chain_precision(chain_precision)
 
   out_dtype = value.dtype
   cdt = jnp.float32 if matmul_precision == "highest" else jnp.bfloat16
@@ -1130,6 +1136,7 @@ def tokamax_gdn_chunk_gated_delta_rule_m3(
         two_pass_bf16=two_pass_bf16,
         segment_ids=seg,
         implementation=implementation,
+        mini_batch=mini_batch,
     )
     return out.astype(out_dtype)
 
@@ -1237,6 +1244,10 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       kernel: str = "jax",
       kda_max_segments: int = 64,
       tokamax_two_pass_bf16: bool = False,
+      tokamax_chunk_size: int = 0,
+      tokamax_chain_precision: str = "highest",
+      tokamax_mini_batch: int = 0,
+      conv_impl: str = "gather",
       pallas_backward: bool = True,
       two_phase: bool = False,
       inverse_precision: str = "highest",
@@ -1250,6 +1261,11 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     if kernel not in ("jax", "pallas", "tokamax", "tokamax_gdn"):
       raise ValueError(f"Expected kernel in ('jax', 'pallas', 'tokamax', 'tokamax_gdn'), got {kernel!r}.")
     self.tokamax_two_pass_bf16 = tokamax_two_pass_bf16
+    self.tokamax_chunk_size = tokamax_chunk_size or chunk_size
+    self.tokamax_chain_precision, self.tokamax_mini_batch = tokamax_chain_precision, tokamax_mini_batch
+    if conv_impl not in ("gather", "shift"):
+      raise ValueError(f"Expected conv_impl in ('gather', 'shift'), got {conv_impl!r}.")
+    self.conv_impl = conv_impl
     self.kernel, self.sharding, self.kda_max_segments = kernel, sharding_obj, kda_max_segments
     self.pallas_backward = pallas_backward
     if matmul_precision not in _GDN_PRECISIONS:
@@ -1310,9 +1326,12 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     qkv = checkpoint_name(self.in_proj_qkv(hidden_states), "qkv_proj")
     if segment_ids is not None:
       # Raw 1-indexed doc IDs: per-tap same-document masking.
-      conv_out = gdn_boundary.segmented_causal_depthwise_conv1d(
-          qkv, self.conv1d.kernel[...], segment_ids, self.conv_kernel_size, dtype=self.dtype
+      conv_fn = (
+          gdn_boundary.segmented_causal_depthwise_conv1d_shift
+          if self.conv_impl == "shift"
+          else gdn_boundary.segmented_causal_depthwise_conv1d
       )
+      conv_out = conv_fn(qkv, self.conv1d.kernel[...], segment_ids, self.conv_kernel_size, dtype=self.dtype)
       mixed_qkv = jax.nn.silu(conv_out.astype(jnp.float32)).astype(self.dtype)
     else:
       mixed_qkv = jax.nn.silu(self.conv1d(qkv))
@@ -1374,7 +1393,9 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           value,
           g=g,
           beta_logits=beta_logits,
-          chunk_size=self.chunk_size,
+          chunk_size=self.tokamax_chunk_size,
+          chain_precision=self.tokamax_chain_precision,
+          mini_batch=self.tokamax_mini_batch or None,
           use_qk_l2norm_in_kernel=True,
           segment_ids=segment_ids,
           matmul_precision=self.matmul_precision,
@@ -3076,6 +3097,10 @@ class Qwen3_8DecoderLayer(nnx.Module):
           kernel=str(getattr(c, "gdn_kernel", "jax")),
           kda_max_segments=int(getattr(c, "gdn_kda_max_segments", 64)),
           tokamax_two_pass_bf16=bool(getattr(c, "gdn_tokamax_two_pass_bf16", False)),
+          tokamax_chunk_size=int(getattr(c, "gdn_tokamax_chunk_size", 0)),
+          tokamax_chain_precision=str(getattr(c, "gdn_tokamax_chain_precision", "highest")),
+          tokamax_mini_batch=int(getattr(c, "gdn_tokamax_mini_batch", 0)),
+          conv_impl=str(getattr(c, "gdn_conv_impl", "gather")),
           pallas_backward=bool(getattr(c, "gdn_pallas_backward", True)),
           two_phase=bool(getattr(c, "gdn_two_phase", False)),
           inverse_precision=str(getattr(c, "gdn_inverse_precision", "highest")),
