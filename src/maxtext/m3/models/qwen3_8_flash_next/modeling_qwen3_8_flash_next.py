@@ -1063,6 +1063,60 @@ def tokamax_chunk_gated_delta_rule_m3(
   return _gdn_shard_map(_core, query, key, value, g, beta, segment_ids, sharding)
 
 
+def tokamax_gdn_chunk_gated_delta_rule_m3(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    g: jax.Array,
+    beta_logits: jax.Array,
+    chunk_size: int = 64,
+    use_qk_l2norm_in_kernel: bool = True,
+    segment_ids: jax.Array | None = None,
+    matmul_precision: str = "highest",
+    two_pass_bf16: bool = False,
+    sharding: Sharding | None = None,
+    implementation: str | None = None,
+) -> jax.Array:
+  """Chunked GDN through the vendored Tokamax `gated_delta_net` Mosaic kernels (forward and custom backward).
+
+  The op takes GQA natively (value head i reads key head i // (h // h_k)), packed `segment_ids` with the same
+  semantics as `gdn_boundary` (an id change starts a document, `<= 0` is padding that freezes the state, so a
+  document continues across an inner padding run), `beta` as pre-sigmoid logits and `g` as the float32 log-decay.
+  `matmul_precision='highest'` feeds float32 q/k/v (as the JAX path); otherwise bfloat16.
+  """
+  from maxtext.kernels.attention import tokamax_gdn  # pylint: disable=import-outside-toplevel
+
+  out_dtype = value.dtype
+  cdt = jnp.float32 if matmul_precision == "highest" else jnp.bfloat16
+  if implementation is None:
+    mesh = jax.sharding.get_abstract_mesh()
+    on_tpu = m3_kernels.is_tpu_mesh(mesh) if not mesh.empty else jax.default_backend() == "tpu"
+    implementation = "mosaic" if on_tpu else "xla"
+  if implementation == "mosaic" and jax.default_backend() != "tpu":
+    # AOT cross-compilation (or PALLAS_INTERPRET=1 tests) from a CPU host.
+    tokamax_gdn.enable_cross_compile()
+  if segment_ids is not None:
+    segment_ids = jnp.broadcast_to(segment_ids, key.shape[:2]).astype(jnp.int32)
+
+  def _core(q, k, v, g_, b_, seg):
+    out, _ = tokamax_gdn.tokamax_chunk_gated_delta_rule(
+        q,
+        k,
+        v,
+        g_,
+        b_,
+        chunk_size=chunk_size,
+        use_qk_norm_in_gdn=use_qk_l2norm_in_kernel,
+        compute_dtype=cdt,
+        two_pass_bf16=two_pass_bf16,
+        segment_ids=seg,
+        implementation=implementation,
+    )
+    return out.astype(out_dtype)
+
+  return _gdn_shard_map(_core, query, key, value, g, beta_logits, segment_ids, sharding)
+
+
 def jax_recurrent_gated_delta_rule(
     query: jax.Array,
     key: jax.Array,
@@ -1163,6 +1217,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       matmul_precision: str = "highest",
       kernel: str = "jax",
       kda_max_segments: int = 64,
+      tokamax_two_pass_bf16: bool = False,
       pallas_backward: bool = True,
       two_phase: bool = False,
       inverse_precision: str = "highest",
@@ -1173,8 +1228,9 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     self.two_phase = two_phase
     self.inverse_precision = inverse_precision
     self.output_precision = output_precision
-    if kernel not in ("jax", "pallas", "tokamax"):
-      raise ValueError(f"Expected kernel in ('jax', 'pallas', 'tokamax'), got {kernel!r}.")
+    if kernel not in ("jax", "pallas", "tokamax", "tokamax_gdn"):
+      raise ValueError(f"Expected kernel in ('jax', 'pallas', 'tokamax', 'tokamax_gdn'), got {kernel!r}.")
+    self.tokamax_two_pass_bf16 = tokamax_two_pass_bf16
     self.kernel, self.sharding, self.kda_max_segments = kernel, sharding_obj, kda_max_segments
     self.pallas_backward = pallas_backward
     if matmul_precision not in _GDN_PRECISIONS:
@@ -1243,7 +1299,8 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       mixed_qkv = jax.nn.silu(self.conv1d(qkv))
     z = self.in_proj_z(hidden_states).reshape(b, s, self.num_v_heads, self.head_v_dim)
 
-    beta = jax.nn.sigmoid(self.in_proj_b(hidden_states))
+    beta_logits = self.in_proj_b(hidden_states)
+    beta = jax.nn.sigmoid(beta_logits)
     g = -jnp.exp(self.A_log[...].astype(jnp.float32)) * jax.nn.softplus(
         self.in_proj_a(hidden_states).astype(jnp.float32) + self.dt_bias[...].astype(jnp.float32)
     )
@@ -1289,6 +1346,21 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           matmul_precision=self.matmul_precision,
           sharding=self.sharding,
           pallas_backward=self.pallas_backward,
+      )
+      last_state = None
+    elif self.kernel == "tokamax_gdn" and initial_state is None and not output_final_state and init_seg is None:
+      core_attn_out = tokamax_gdn_chunk_gated_delta_rule_m3(
+          query,
+          key,
+          value,
+          g=g,
+          beta_logits=beta_logits,
+          chunk_size=self.chunk_size,
+          use_qk_l2norm_in_kernel=True,
+          segment_ids=segment_ids,
+          matmul_precision=self.matmul_precision,
+          two_pass_bf16=self.tokamax_two_pass_bf16,
+          sharding=self.sharding,
       )
       last_state = None
     elif self.kernel == "tokamax" and initial_state is None and not output_final_state and init_seg is None:
@@ -2982,6 +3054,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           matmul_precision=str(getattr(c, "gdn_matmul_precision", "highest")),
           kernel=str(getattr(c, "gdn_kernel", "jax")),
           kda_max_segments=int(getattr(c, "gdn_kda_max_segments", 64)),
+          tokamax_two_pass_bf16=bool(getattr(c, "gdn_tokamax_two_pass_bf16", False)),
           pallas_backward=bool(getattr(c, "gdn_pallas_backward", True)),
           two_phase=bool(getattr(c, "gdn_two_phase", False)),
           inverse_precision=str(getattr(c, "gdn_inverse_precision", "highest")),
