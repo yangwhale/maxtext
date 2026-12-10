@@ -469,6 +469,76 @@ _GDN_PRECISIONS = {
 }
 
 
+def _gdn_mm(a: jax.Array, b: jax.Array, prec: Any) -> jax.Array:
+  return jnp.matmul(a, b, precision=prec, preferred_element_type=jnp.float32)
+
+
+def _gdn_t(x: jax.Array) -> jax.Array:
+  return jnp.swapaxes(x, -1, -2)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(7,))
+def _gdn_two_phase_core(qg, qkm, kc, u, kd, dl, s0, prec):
+  """State recurrence of the chunked gated delta rule with only the state update inside the scan.
+
+  Inputs are chunk-major (leading axis = chunk n), float32, already in value-head space:
+    qg [N,b,h,C,dk]  query * exp(g_cumsum) (* boundary mask)     kc [N,b,h,C,dk]  A^-1 (k beta exp(g))
+    qkm [N,b,h,C,C]  (q k^T) * decay mask                         u  [N,b,h,C,dv]  A^-1 (v beta)
+    kd [N,b,h,C,dk]  k * exp(g_last - g) (* boundary mask)        dl [N,b,h]       exp(g_last) (* keep mask)
+    s0 [b,h,dk,dv]   initial state
+  Recurrence: V_n = U_n - Kc_n S_n;  S_{n+1} = dl_n S_n + Kd_n^T V_n;  O_n = Qg_n S_n + QKm_n V_n.
+  Only the two state matmuls run sequentially; the outputs and the whole backward except the two-matmul
+  reverse state recurrence are batched over chunks.
+  """
+  o, _ = _gdn_two_phase_fwd(qg, qkm, kc, u, kd, dl, s0, prec)
+  return o
+
+
+def _gdn_two_phase_states(kc, u, kd, dl, s0, prec):
+  def step(carry, xs):
+    kc_n, u_n, kd_n, dl_n = xs
+    v_n = u_n - _gdn_mm(kc_n, carry, prec)
+    new = carry * dl_n[..., None, None] + _gdn_mm(_gdn_t(kd_n), v_n, prec)
+    return new, (carry, v_n)
+
+  s_last, (states, v) = jax.lax.scan(step, s0, (kc, u, kd, dl))
+  return s_last, states, v
+
+
+def _gdn_two_phase_fwd(qg, qkm, kc, u, kd, dl, s0, prec):
+  _, states, v = _gdn_two_phase_states(kc, u, kd, dl, s0, prec)
+  o = _gdn_mm(qg, states, prec) + _gdn_mm(qkm, v, prec)
+  return o, (qg, qkm, kc, kd, dl, states, v)
+
+
+def _gdn_two_phase_bwd(prec, res, d_o):
+  qg, qkm, kc, kd, dl, states, v = res
+  d_o = d_o.astype(jnp.float32)
+  d_qg = _gdn_mm(d_o, _gdn_t(states), prec)
+  d_qkm = _gdn_mm(d_o, _gdn_t(v), prec)
+  d_v_out = _gdn_mm(_gdn_t(qkm), d_o, prec)
+  d_s_out = _gdn_mm(_gdn_t(qg), d_o, prec) - _gdn_mm(_gdn_t(kc), d_v_out, prec)
+
+  def step(carry, xs):  # carry = dL/dS_{n+1}
+    d_s_out_n, kc_n, kd_n, dl_n = xs
+    g_n = d_s_out_n + carry * dl_n[..., None, None] - _gdn_mm(_gdn_t(kc_n), _gdn_mm(kd_n, carry, prec), prec)
+    return g_n, carry
+
+  d_s0, h = jax.lax.scan(step, jnp.zeros_like(states[0]), (d_s_out, kc, kd, dl), reverse=True)
+  d_v = d_v_out + _gdn_mm(kd, h, prec)
+  d_kc = -_gdn_mm(d_v, _gdn_t(states), prec)
+  d_kd = _gdn_mm(v, _gdn_t(h), prec)
+  d_dl = jnp.sum(states * h, axis=(-1, -2))
+  return d_qg, d_qkm, d_kc, d_v, d_kd, d_dl, d_s0
+
+
+def _gdn_two_phase_fwd_rule(qg, qkm, kc, u, kd, dl, s0, prec):
+  return _gdn_two_phase_fwd(qg, qkm, kc, u, kd, dl, s0, prec)
+
+
+_gdn_two_phase_core.defvjp(_gdn_two_phase_fwd_rule, _gdn_two_phase_bwd)
+
+
 def jax_chunk_gated_delta_rule(
     query: jax.Array,
     key: jax.Array,
@@ -483,8 +553,13 @@ def jax_chunk_gated_delta_rule(
     segment_ids: jax.Array | None = None,
     init_seg: jax.Array | None = None,
     matmul_precision: str = "highest",
+    two_phase: bool = False,
 ) -> tuple[jax.Array, jax.Array | None]:
   """Chunked Gated DeltaNet forward pass in float32 with sequence boundaries.
+
+  `two_phase=True` keeps only the state update in the chunk scan (`_gdn_two_phase_core`, custom VJP): the
+  intra-chunk q k^T, the outputs and the backward except a two-matmul reverse state recurrence are batched
+  over all chunks. Same math as the default scan, different association of the float32 products.
 
   `matmul_precision` sets the precision of the float32 chunk matmuls (`highest`: full float32, the default;
   `high`: three bfloat16 passes; `default`: one bfloat16 pass). The unit-lower inverse always runs at `highest`.
@@ -565,6 +640,36 @@ def jax_chunk_gated_delta_rule(
   v_inv, k_cumdecay = jnp.split(solved, [d_v], axis=-1)
 
   init_state = _init_state((b, h, d_k, d_v), initial_state)
+
+  if two_phase:
+    def _rep(x):  # key-head -> value-head space: [b, h_k, N, C, d] -> [b, h, N, C, d]
+      if rep == 1:
+        return x
+      return jnp.broadcast_to(x[:, :, None], (b, h_k, rep) + x.shape[2:]).reshape((b, h) + x.shape[2:])
+
+    q_v, k_v = _rep(query), _rep(key)
+    qk = _rep(jnp.matmul(query, jnp.swapaxes(key, -1, -2), precision=prec))
+    g_exp_fwd = jnp.exp(g_cumsum) if m_in is None else jnp.exp(g_cumsum) * m_in
+    qg = q_v * g_exp_fwd[..., None]
+    qkm = qk * decay_mask
+    dl = jnp.exp(g_cumsum[..., -1])
+    if m_keep is not None:
+      dl = dl * m_keep[..., 0]
+    if m_out is not None:
+      bwd_diff = jnp.where(m_out > 0.5, g_cumsum[..., -1:] - g_cumsum, -1e30)
+      kd = k_v * (jnp.exp(bwd_diff) * m_out)[..., None]
+    else:
+      kd = k_v * jnp.exp(g_cumsum[..., -1:] - g_cumsum)[..., None]
+    cm = lambda x: jnp.moveaxis(x, 2, 0)
+    core_chunks = _gdn_two_phase_core(cm(qg), cm(qkm), cm(k_cumdecay), cm(v_inv), cm(kd), cm(dl), init_state, prec)
+    if valid_c is not None:
+      core_chunks = jnp.where(cm(valid_c)[..., None], core_chunks, 0.0)
+    final_state = None
+    if output_final_state:
+      final_state, _, _ = _gdn_two_phase_states(cm(k_cumdecay), cm(v_inv), cm(kd), cm(dl), init_state, prec)
+    core_out = jnp.moveaxis(core_chunks, 0, 2).reshape(b, h, total_s, d_v)
+    core_out = jnp.swapaxes(core_out[:, :, :s, :], 1, 2).astype(init_dtype)
+    return core_out, final_state
 
   def _chunk_step(carry, xs):
     if boundary is None:
@@ -1044,9 +1149,11 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       kernel: str = "jax",
       kda_max_segments: int = 64,
       pallas_backward: bool = True,
+      two_phase: bool = False,
       rngs: nnx.Rngs,
   ):
     sharding_obj = sharding or DefaultSharding()
+    self.two_phase = two_phase
     if kernel not in ("jax", "pallas", "tokamax"):
       raise ValueError(f"Expected kernel in ('jax', 'pallas', 'tokamax'), got {kernel!r}.")
     self.kernel, self.sharding, self.kda_max_segments = kernel, sharding_obj, kda_max_segments
@@ -1195,6 +1302,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           segment_ids=segment_ids,
           init_seg=init_seg,
           matmul_precision=self.matmul_precision,
+          two_phase=self.two_phase,
       )
     core_normed = self.norm(core_attn_out, z).reshape(b, s, self.value_dim)
     out = checkpoint_name(self.out_proj(core_normed), "out_proj")
@@ -2655,6 +2763,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           kernel=str(getattr(c, "gdn_kernel", "jax")),
           kda_max_segments=int(getattr(c, "gdn_kda_max_segments", 64)),
           pallas_backward=bool(getattr(c, "gdn_pallas_backward", True)),
+          two_phase=bool(getattr(c, "gdn_two_phase", False)),
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(

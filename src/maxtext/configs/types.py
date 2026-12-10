@@ -2810,6 +2810,14 @@ class Qwen3_8FlashNext(BaseModel):
           " the compute dtype (no float32 copies of the residual are saved or re-read in the backward pass)."
       ),
   )
+  gdn_two_phase: bool = Field(
+      False,
+      description=(
+          "Qwen3.8 GDN, gdn_kernel='jax': keep only the state update inside the chunk scan (custom VJP); the"
+          " intra-chunk q k^T, the outputs and the backward except a two-matmul reverse state recurrence are batched"
+          " over all chunks. Same math, different association of the float32 products."
+      ),
+  )
   gdn_kernel: Literal["jax", "pallas", "tokamax"] = Field(
       "jax",
       description=(
