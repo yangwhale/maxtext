@@ -1252,9 +1252,11 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       two_phase: bool = False,
       inverse_precision: str = "highest",
       output_precision: str | None = None,
+      conv_boundary_elementwise: bool = False,
       rngs: nnx.Rngs,
   ):
     sharding_obj = sharding or DefaultSharding()
+    self.conv_boundary_elementwise = conv_boundary_elementwise
     self.two_phase = two_phase
     self.inverse_precision = inverse_precision
     self.output_precision = output_precision
@@ -1326,12 +1328,19 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
     qkv = checkpoint_name(self.in_proj_qkv(hidden_states), "qkv_proj")
     if segment_ids is not None:
       # Raw 1-indexed doc IDs: per-tap same-document masking.
-      conv_fn = (
-          gdn_boundary.segmented_causal_depthwise_conv1d_shift
-          if self.conv_impl == "shift"
-          else gdn_boundary.segmented_causal_depthwise_conv1d
-      )
-      conv_out = conv_fn(qkv, self.conv1d.kernel[...], segment_ids, self.conv_kernel_size, dtype=self.dtype)
+      if self.conv_impl == "shift":
+        conv_out = gdn_boundary.segmented_causal_depthwise_conv1d_shift(
+            qkv, self.conv1d.kernel[...], segment_ids, self.conv_kernel_size, dtype=self.dtype
+        )
+      else:
+        conv_out = gdn_boundary.segmented_causal_depthwise_conv1d(
+            qkv,
+            self.conv1d.kernel[...],
+            segment_ids,
+            self.conv_kernel_size,
+            dtype=self.dtype,
+            boundary_elementwise=self.conv_boundary_elementwise,
+        )
       mixed_qkv = jax.nn.silu(conv_out.astype(jnp.float32)).astype(self.dtype)
     else:
       mixed_qkv = jax.nn.silu(self.conv1d(qkv))
@@ -3105,6 +3114,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           two_phase=bool(getattr(c, "gdn_two_phase", False)),
           inverse_precision=str(getattr(c, "gdn_inverse_precision", "highest")),
           output_precision=(getattr(c, "gdn_two_phase_batched_precision", "") or None),
+          conv_boundary_elementwise=bool(getattr(c, "gdn_conv_boundary_elementwise", False)),
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(
