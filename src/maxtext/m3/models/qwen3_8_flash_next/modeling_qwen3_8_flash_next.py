@@ -2798,6 +2798,13 @@ class Qwen3_8DecoderLayer(nnx.Module):
       )
     self.mlp_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
     moe_executor = m3_moe.moe_from_config(c, sharding_obj)
+    if bool(getattr(c, "moe_ring_ep", False)):
+      moe_executor = dataclasses.replace(
+          moe_executor,
+          ring_ep=True,
+          ring_buffer_factor=float(getattr(c, "moe_ring_buffer_factor", 2.0)),
+          ring_combine_f32=bool(getattr(c, "moe_ring_combine_f32", True)),
+      )
     if bool(getattr(c, "moe_lean_dispatch", False)):
       moe_executor = dataclasses.replace(
           moe_executor,

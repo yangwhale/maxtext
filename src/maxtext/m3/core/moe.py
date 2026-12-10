@@ -353,6 +353,14 @@ class MoEExecutor:
   # lean_dispatch only: the down-projection grouped matmul writes its rows in the activation dtype (bfloat16)
   # instead of float32; the weighted combine over the k slots still accumulates in float32.
   lean_bf16_expert_out: bool = False
+  # Ring of experts (EP > 1, expert weights FSDP-sharded on the expert axis with the EP axis minor-most): the
+  # tokens are all-gathered over the EP axis, each EP rank runs its own experts on the rows routed to them and
+  # the partial outputs are reduce-scattered back, so the expert weights are only gathered within an EP rank's
+  # FSDP group. `ring_buffer_factor` bounds the rows one rank handles to factor * (local tokens * top_k); if a
+  # step routes more than that to one rank the layer output is poisoned with NaN instead of silently dropping.
+  ring_ep: bool = False
+  ring_buffer_factor: float = 2.0
+  ring_combine_f32: bool = True
 
   def __post_init__(self) -> None:
     _validate_dropless_buffer_factor(self.dropless_buffer_factor)
@@ -1279,6 +1287,112 @@ def _lean_combine_rows_bwd(num_tokens, res, g):
 _lean_combine_rows.defvjp(_lean_combine_rows_fwd, _lean_combine_rows_bwd)
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _gather_rows_f32_bwd(x: jax.Array, idx: jax.Array, num_rows: int) -> jax.Array:
+  """`x[idx]` (x has `num_rows` rows) whose VJP scatter-adds the row gradients in float32, then casts once."""
+  return x[idx]
+
+
+def _gather_rows_f32_bwd_fwd(x, idx, num_rows):
+  return x[idx], (idx, jnp.zeros((), x.dtype))
+
+
+def _gather_rows_f32_bwd_bwd(num_rows, res, g):
+  idx, proto = res
+  dx = jnp.zeros((num_rows, g.shape[-1]), jnp.float32).at[idx].add(g.astype(jnp.float32)).astype(proto.dtype)
+  return dx, None
+
+
+_gather_rows_f32_bwd.defvjp(_gather_rows_f32_bwd_fwd, _gather_rows_f32_bwd_bwd)
+
+
+def _ring_ep_local(
+    flat_x: jax.Array,
+    indices_sh: jax.Array,
+    weights_sh: jax.Array,
+    local_projs: tuple[jax.Array, ...],
+    *,
+    num_experts: int,
+    ep_axis: str,
+    ep_size: int,
+    experts_per_shard: int,
+    buffer_factor: float,
+    combine_f32: bool,
+    fused: bool,
+    matmul_fn: Callable[..., jax.Array],
+    activation: Callable[[jax.Array], jax.Array],
+    swiglu_limit: float | None,
+) -> jax.Array:
+  """Ring-of-experts routed MLP for one device; returns this device's [T, D] output.
+
+  Expert g lives on weight shard s = g // c (c = `experts_per_shard`), shard s = f * EP + e, so its EP rank is
+  e = s % EP and, after the FSDP all-gather of rank e's shards (concatenated in f order), its local index is
+  (s // EP) * c + g % c.
+  """
+  num_tokens, d_dim = flat_x.shape
+  top_k = indices_sh.shape[-1]
+  num_slots = num_tokens * top_k
+  e_loc = num_experts // ep_size
+  # Expert-slot-major local slots s = j * T + t, sorted by (owner rank, local expert).
+  idx_km = jnp.reshape(jnp.transpose(jnp.reshape(indices_sh, (num_tokens, top_k))), (num_slots,)).astype(jnp.int32)
+  w_km = jnp.reshape(jnp.transpose(jnp.reshape(weights_sh, (num_tokens, top_k))), (num_slots,))
+  shard = idx_km // experts_per_shard
+  owner = shard % ep_size
+  local = (shard // ep_size) * experts_per_shard + idx_km % experts_per_shard
+  perm = jnp.argsort(owner * e_loc + local, stable=True).astype(jnp.int32)
+  sorted_tok = perm % num_tokens
+  sorted_local = local[perm]
+  sorted_w = w_km[perm]
+  seg_counts = jnp.bincount(owner, length=ep_size).astype(jnp.int32)
+  seg_start = jnp.cumsum(seg_counts) - seg_counts
+
+  x_all = jax.lax.all_gather(flat_x, ep_axis, axis=0, tiled=True)  # [EP * T, D]
+  tok_all = jax.lax.all_gather(sorted_tok, ep_axis, axis=0)  # [EP, kT]
+  loc_all = jax.lax.all_gather(sorted_local, ep_axis, axis=0)
+  w_all = jax.lax.all_gather(sorted_w, ep_axis, axis=0)
+  cnt_all = jax.lax.all_gather(seg_counts, ep_axis, axis=0)  # [EP(src), EP(dst)]
+  start_all = jax.lax.all_gather(seg_start, ep_axis, axis=0)
+  me = jax.lax.axis_index(ep_axis)
+  n_p = cnt_all[:, me]
+  st_p = start_all[:, me]
+  cum = jnp.cumsum(n_p)
+  total = cum[-1]
+
+  cap = _align_up(max(1, int(math.ceil(num_slots * buffer_factor))), 128)
+  r = jnp.arange(cap, dtype=jnp.int32)
+  p_r = jnp.minimum(jnp.searchsorted(cum, r, side="right"), ep_size - 1).astype(jnp.int32)
+  src = st_p[p_r] + (r - (cum[p_r] - n_p[p_r]))
+  valid_r = r < total
+  src = jnp.where(valid_r, src, 0)
+  key_r = jnp.where(valid_r, loc_all[p_r, src], e_loc)
+  tok_r = jnp.where(valid_r, p_r * num_tokens + tok_all[p_r, src], 0)
+  w_r = jnp.where(valid_r, w_all[p_r, src], jnp.zeros((), w_all.dtype))
+  order = jnp.argsort(key_r, stable=True).astype(jnp.int32)
+  rows_tok = tok_r[order]
+  rows_w = w_r[order]
+  group_sizes = jnp.bincount(key_r, length=e_loc + 1)[:e_loc].astype(jnp.int32)
+
+  xs = _gather_rows_f32_bwd(x_all, rows_tok, ep_size * num_tokens)
+  expert_out = _run_local_expert_mlp(
+      xs,
+      local_projs,
+      group_sizes,
+      fused=fused,
+      matmul_fn=matmul_fn,
+      activation=activation,
+      swiglu_limit=swiglu_limit,
+      out_dtype=_COMBINE_DTYPE,
+  )
+  contrib = expert_out.astype(_COMBINE_DTYPE) * rows_w.astype(_COMBINE_DTYPE)[:, None]
+  out_all = jnp.zeros((ep_size * num_tokens, d_dim), _COMBINE_DTYPE).at[rows_tok].add(contrib)
+  if not combine_f32:
+    out_all = out_all.astype(flat_x.dtype)
+  out = jax.lax.psum_scatter(out_all, ep_axis, scatter_dimension=0, tiled=True)
+  # Rows past the buffer would be dropped: make that loud instead of silent.
+  overflow = jax.lax.pmax(total, ep_axis) > cap
+  return jnp.where(overflow, jnp.full((), jnp.nan, out.dtype), out)
+
+
 def _run_local_expert_mlp(
     sorted_x: jax.Array,
     projections: tuple[jax.Array, ...],
@@ -1535,6 +1649,27 @@ def _sharded_grouped(
   if mlp_dim % tp_size != 0:
     raise ValueError(f"Expert MLP dim ({mlp_dim}) must be divisible by tensor parallelism size ({tp_size}).")
 
+  ring_gather_axes: tuple[str, ...] = ()
+  ring_experts_per_shard = 0
+  if executor.ring_ep:
+    if ep_size <= 1 or not fused or is_4d_fused or tp_size != 1:
+      raise ValueError("ring_ep needs EP > 1, fused 3D gate_up_proj (moe_gate_up_3d) and no tensor parallelism.")
+    # Expert weights are FSDP-sharded on the expert axis (moe_fsdp_on_experts): dim 0 over the weight `embed`
+    # axes, whose minor-most axis must be the EP axis.
+    dim0_axes = tuple(
+        ax
+        for ax in ("fsdp", "fsdp_transpose", "context", "expert")
+        if ax in mesh.axis_names and int(mesh.shape[ax]) > 1
+    )
+    if not dim0_axes or dim0_axes[-1] != ep_axes[0]:
+      raise ValueError(f"ring_ep expects the EP axis {ep_axes} minor-most in the expert weight axes {dim0_axes}.")
+    ring_gather_axes = dim0_axes[:-1]
+    n_shards = math.prod(int(mesh.shape[ax]) for ax in dim0_axes)
+    if num_experts % n_shards != 0:
+      raise ValueError(f"num_experts {num_experts} not divisible by the {n_shards} expert weight shards.")
+    ring_experts_per_shard = num_experts // n_shards
+    proj_specs = (P(dim0_axes, None, None), P(dim0_axes, None, None))
+
   raw_length_ax = kernels.resolve_mesh_axes(mesh, executor.length)
   claimed_axes = set(kernels.mesh_axis_names(batch_ax)) | set(ep_axes) | set(tp_axes)
   cand_length_axes = [
@@ -1559,7 +1694,10 @@ def _sharded_grouped(
     return (w_gu, w_dn)
 
   def per_device(x_sh: jax.Array, weights_sh: jax.Array, indices_sh: jax.Array, *proj_sh: jax.Array) -> jax.Array:
-    if fsdp_names:
+    if executor.ring_ep:
+      if ring_gather_axes:
+        proj_sh = tuple(jax.lax.all_gather(w, ring_gather_axes, axis=0, tiled=True) for w in proj_sh)
+    elif fsdp_names:
       proj_sh = tuple(
           jax.lax.all_gather(w, fsdp_names, axis=d, tiled=True) for w, d in zip(proj_sh, gather_dims, strict=True)
       )
@@ -1674,6 +1812,27 @@ def _sharded_grouped(
       if tp_axes:
         combined = jax.lax.psum(combined, tp_axes)
       return jnp.reshape(combined, (b_loc, seq_len, d_dim))
+
+    if executor.ring_ep:
+      out_tok = _ring_ep_local(
+          flat_x,
+          indices_sh,
+          weights_sh,
+          local_projs,
+          num_experts=num_experts,
+          ep_axis=ep_axes[0],
+          ep_size=ep_size,
+          experts_per_shard=ring_experts_per_shard,
+          buffer_factor=executor.ring_buffer_factor,
+          combine_f32=executor.ring_combine_f32,
+          fused=fused,
+          matmul_fn=matmul_fn,
+          activation=activation,
+          swiglu_limit=swiglu_limit,
+      )
+      if tp_axes:
+        out_tok = jax.lax.psum(out_tok, tp_axes)
+      return jnp.reshape(out_tok, (b_loc, seq_len, d_dim)).astype(_COMBINE_DTYPE)
 
     # Multi-device Expert Parallelism (EP > 1) via ragged_all_to_all.
     ep_axis = ep_axes[0]

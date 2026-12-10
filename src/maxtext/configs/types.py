@@ -2898,6 +2898,26 @@ class Qwen3_8FlashNext(BaseModel):
           " (the weighted combine still accumulates in float32). Halves the [T*k, D] expert-output buffers."
       ),
   )
+  moe_ring_ep: bool = Field(
+      False,
+      description=(
+          "m3 MoE with expert parallelism (ici_expert_parallelism > 1): ring of experts. Tokens are all-gathered"
+          " over the EP axis, each EP rank runs its experts on the rows routed to them, partial outputs are"
+          " reduce-scattered back; expert weights are only all-gathered inside an EP rank's FSDP group. Needs"
+          " moe_gate_up_3d and moe_fsdp_on_experts."
+      ),
+  )
+  moe_ring_buffer_factor: float = Field(
+      2.0,
+      description=(
+          "moe_ring_ep: rows one EP rank handles per layer, as a multiple of (local tokens x top_k). A step that"
+          " routes more than that to one rank yields NaN (never silently drops tokens)."
+      ),
+  )
+  moe_ring_combine_f32: bool = Field(
+      True,
+      description="moe_ring_ep: reduce-scatter the partial expert outputs in float32 (False: activation dtype).",
+  )
   moe_gate_up_3d: bool = Field(
       False,
       description=(
