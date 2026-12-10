@@ -33,6 +33,8 @@ Sections (in dependency order):
 
 from collections.abc import Callable
 from collections.abc import Sequence
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
@@ -2110,6 +2112,143 @@ class Qwen3_8Experts(nnx.Module):
     return out
 
 
+# Concrete device mesh for `Qwen3_8RoutedExperts` (RoutedMoE builds its own `shard_map` over it). Set by
+# `Qwen3_8FlashNextModel.__init__` around construction; the layers do not otherwise see the mesh.
+_ROUTED_MOE_MESH: contextvars.ContextVar[Any] = contextvars.ContextVar("_qwen3_8_routed_moe_mesh", default=None)
+
+
+@contextlib.contextmanager
+def routed_moe_mesh(mesh: Any):
+  """Makes `mesh` the mesh `Qwen3_8RoutedExperts` built inside this context run their `shard_map` on."""
+  token = _ROUTED_MOE_MESH.set(mesh)
+  try:
+    yield
+  finally:
+    _ROUTED_MOE_MESH.reset(token)
+
+
+class _RoutedMoEConfig:
+  """Read-only view of the run config with the fields RoutedMoE must see differently for Qwen3.8.
+
+  - `norm_topk_prob=False`: RoutedMoE already takes a float32 softmax over the top-k logits, which equals the
+    Qwen renormalized top-k of the full softmax; a second (bfloat16) division would only add rounding.
+  - `load_balance_loss_weight=0`: the Qwen router loss is computed outside from the full router probabilities.
+  - `routed_bias=False`, `routed_bias_update_rate=0`, `use_random_routing=False`: plain top-k routing.
+  Equality and hash follow the wrapped config and overrides, so the static part of every layer's graph matches.
+  """
+
+  _OVERRIDES = (
+      ("norm_topk_prob", False),
+      ("load_balance_loss_weight", 0.0),
+      ("routed_bias", False),
+      ("routed_bias_update_rate", 0.0),
+      ("use_random_routing", False),
+  )
+
+  def __init__(self, base: Any):
+    object.__setattr__(self, "_base", base)
+    object.__setattr__(self, "_over", dict(self._OVERRIDES))
+
+  def __getattr__(self, name: str) -> Any:
+    over = object.__getattribute__(self, "_over")
+    if name in over:
+      return over[name]
+    return getattr(object.__getattribute__(self, "_base"), name)
+
+  def __setattr__(self, name: str, value: Any) -> None:
+    raise AttributeError("_RoutedMoEConfig is read-only.")
+
+  def __eq__(self, other: Any) -> bool:
+    return isinstance(other, _RoutedMoEConfig) and other._base is self._base
+
+  def __hash__(self) -> int:
+    return hash(("_RoutedMoEConfig", id(self._base)))
+
+
+class Qwen3_8RoutedExperts(nnx.Module):
+  """Routed experts on the RoutedMoE sparse-matmul path (`qwen_moe_routed_impl=True`).
+
+  Holds a `layers.moe.RoutedMoE` whose `wi_0` (E, H, I), `wi_1` (E, H, I) and `wo` (E, I, H) are the expert
+  weights, sharded by the run's `logical_axis_rules`. The Qwen router logits are handed to
+  `RoutedMoE.sparse_matmul`, which picks the top-k experts and weights them with a float32 softmax over the top-k
+  logits; RoutedMoE's own gate is not used and is dropped.
+  """
+
+  def __init__(
+      self,
+      config: Any,
+      *,
+      num_experts: int,
+      num_experts_per_tok: int,
+      moe_mlp_dim: int,
+      dtype: Any,
+      weight_dtype: Any,
+      rngs: nnx.Rngs,
+  ):
+    # pylint: disable=import-outside-toplevel
+    from maxtext.layers import initializers as mt_initializers
+    from maxtext.layers import moe as mt_moe
+
+    mesh = _ROUTED_MOE_MESH.get()
+    if mesh is None or isinstance(mesh, jax.sharding.AbstractMesh):
+      raise ValueError("qwen_moe_routed_impl=True needs the concrete device mesh (build the model with a mesh).")
+    def _frozen(x):
+      return tuple(_frozen(v) for v in x) if isinstance(x, (list, tuple)) else x
+
+    self.logical_axis_rules = _frozen(config.logical_axis_rules)
+    self.routed = mt_moe.RoutedMoE(
+        config=_RoutedMoEConfig(config),
+        num_experts=num_experts,
+        num_experts_per_tok=num_experts_per_tok,
+        mesh=mesh,
+        kernel_init=mt_initializers.nd_dense_init(1.0, "fan_in", "truncated_normal"),
+        kernel_axes=("embed", None),
+        rngs=rngs,
+        intermediate_dim=moe_mlp_dim,
+        weight_dtype=weight_dtype,
+        dtype=dtype,
+    )
+    # Routing comes from the Qwen router: drop RoutedMoE's gate weight, and its Rngs reference (only read by
+    # random routing) so the scanned layers do not share a stateful object.
+    self.routed.gate = None
+    self.routed.rngs = None
+    # Resolve the logical axis names on RoutedMoE's parameters to mesh PartitionSpecs now: the cycle stacking
+    # (`_stack_cycle_vars`) and the m3 sharding helpers only prepend / strip the layer axis on PartitionSpecs.
+    from maxtext.utils.sharding import logical_to_mesh_axes  # pylint: disable=import-outside-toplevel
+
+    for _, var in nnx.iter_graph(self.routed):
+      if isinstance(var, nnx.Variable):
+        spec = var.get_metadata().get("out_sharding")
+        if isinstance(spec, (tuple, list)) and not isinstance(spec, jax.sharding.PartitionSpec):
+          var.set_metadata(out_sharding=logical_to_mesh_axes(tuple(spec), mesh, rules=self.logical_axis_rules))
+
+  def _rules(self) -> Any:
+    from flax.core.spmd import logical_axis_rules  # pylint: disable=import-outside-toplevel
+
+    return logical_axis_rules(self.logical_axis_rules)
+
+  def __call__(self, hidden_states: jax.Array, router_logits: jax.Array) -> jax.Array:
+    """hidden_states (b, s, H), router_logits (b, s, E) -> routed output (b, s, H) in hidden_states.dtype."""
+    r = self.routed
+    with self._rules():
+      out, _, _ = r.sparse_matmul(
+          hidden_states.astype(r.dtype),
+          router_logits,
+          None,
+          r.wi_0[...],
+          r.wi_1[...],
+          r.wo[...],
+          None,
+          None,
+          None,
+      )
+    # RoutedMoE sows overflow / fallback flags; the m3 loss does not collect them, so do not leave new state.
+    for name in ("moe_has_overflow", "moe_dropless_fallback", "moe_required_rbf", "moe_max_load_ratio", "moe_dropped_frac"):
+      if name in vars(r):
+        delattr(r, name)
+    return out.astype(hidden_states.dtype)
+
+
 class Qwen3_8TopKRouter(nnx.Module):
   """Top-k router computing routing weights, expert indices, and full probabilities."""
 
@@ -2141,8 +2280,8 @@ class Qwen3_8TopKRouter(nnx.Module):
         rngs=rngs,
     )
 
-  def __call__(self, hidden_states: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Computes routing weights, selected experts, and full float32 router probabilities."""
+  def __call__(self, hidden_states: jax.Array, return_logits: bool = False) -> tuple[jax.Array, ...]:
+    """Computes routing weights, selected experts, full float32 router probabilities (and the raw logits)."""
     router_logits = self.linear(hidden_states)
     router_probs = jax.nn.softmax(router_logits.astype(jnp.float32), axis=-1)
     router_top_value, router_indices = jax.lax.top_k(router_probs, self.num_experts_per_tok)
@@ -2156,7 +2295,13 @@ class Qwen3_8TopKRouter(nnx.Module):
       j = jnp.arange(self.num_experts_per_tok, dtype=jnp.int32)
       router_indices = (n * self.num_experts_per_tok + j) % self.num_experts
       router_top_value = jnp.full(router_top_value.shape, 1.0 / self.num_experts_per_tok, router_top_value.dtype)
+      # Logits that make any top-k + softmax-over-top-k consumer (the RoutedMoE path) pick the same experts with
+      # equal weights.
+      hit = jnp.any(jax.nn.one_hot(router_indices, self.num_experts, dtype=jnp.bool_), axis=-2)
+      router_logits = jnp.where(hit, 0.0, -30.0).astype(router_logits.dtype)
     routing_weights = (router_top_value * self.routed_scaling_factor).astype(router_logits.dtype)
+    if return_logits:
+      return routing_weights, router_indices, router_probs, router_logits
     return routing_weights, router_indices, router_probs
 
 
@@ -2180,6 +2325,7 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
       gate_up_3d: bool = False,
       fsdp_on_experts: bool = False,
       debug_balanced_routing: bool = False,
+      routed_impl_config: Any = None,
       rngs: nnx.Rngs,
   ):
     if shared_expert_intermediate_size <= 0:
@@ -2204,18 +2350,32 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
         debug_balanced_routing=debug_balanced_routing,
         rngs=rngs,
     )
-    self.experts = Qwen3_8Experts(
-        num_experts=num_experts,
-        emb_dim=emb_dim,
-        moe_mlp_dim=moe_mlp_dim,
-        dtype=dtype,
-        weight_dtype=weight_dtype,
-        sharding=sharding,
-        executor=executor,
-        gate_up_3d=gate_up_3d,
-        fsdp_on_experts=fsdp_on_experts,
-        rngs=rngs,
-    )
+    self.routed_impl = routed_impl_config is not None
+    if self.routed_impl:
+      if routed_scaling_factor != 1.0 or not norm_topk_prob:
+        raise ValueError("qwen_moe_routed_impl=True requires norm_topk_prob=True and routed_scaling_factor=1.0.")
+      self.experts = Qwen3_8RoutedExperts(
+          routed_impl_config,
+          num_experts=num_experts,
+          num_experts_per_tok=num_experts_per_tok,
+          moe_mlp_dim=moe_mlp_dim,
+          dtype=dtype,
+          weight_dtype=weight_dtype,
+          rngs=rngs,
+      )
+    else:
+      self.experts = Qwen3_8Experts(
+          num_experts=num_experts,
+          emb_dim=emb_dim,
+          moe_mlp_dim=moe_mlp_dim,
+          dtype=dtype,
+          weight_dtype=weight_dtype,
+          sharding=sharding,
+          executor=executor,
+          gate_up_3d=gate_up_3d,
+          fsdp_on_experts=fsdp_on_experts,
+          rngs=rngs,
+      )
     self.shared_expert = Qwen3_8MLP(
         emb_dim=emb_dim,
         intermediate_dim=shared_expert_intermediate_size,
@@ -2235,8 +2395,12 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
     orig_shape = hidden_states.shape
     states_3d = hidden_states[:, None, :] if hidden_states.ndim == 2 else hidden_states
 
-    routing_weights, router_indices, router_probs = self.gate(states_3d)
-    routed_out = self.experts(states_3d, router_indices, routing_weights)
+    if self.routed_impl:
+      routing_weights, router_indices, router_probs, router_logits = self.gate(states_3d, return_logits=True)
+      routed_out = self.experts(states_3d, router_logits)
+    else:
+      routing_weights, router_indices, router_probs = self.gate(states_3d)
+      routed_out = self.experts(states_3d, router_indices, routing_weights)
     shared_out = self.shared_expert(states_3d)
     shared_gate = jax.nn.sigmoid(self.shared_expert_gate(states_3d).astype(jnp.float32)).astype(shared_out.dtype)
 
@@ -2817,8 +2981,11 @@ class Qwen3_8DecoderLayer(nnx.Module):
           sharding=sharding or DefaultSharding(),
       )
     self.mlp_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
-    moe_executor = m3_moe.moe_from_config(c, sharding_obj)
-    if bool(getattr(c, "moe_ring_ep", False)):
+    routed_impl = bool(getattr(c, "qwen_moe_routed_impl", False))
+    moe_executor = None if routed_impl else m3_moe.moe_from_config(c, sharding_obj)
+    if routed_impl:
+      pass
+    elif bool(getattr(c, "moe_ring_ep", False)):
       moe_executor = dataclasses.replace(
           moe_executor,
           ring_ep=True,
@@ -2827,9 +2994,9 @@ class Qwen3_8DecoderLayer(nnx.Module):
           ring_return_a2a=bool(getattr(c, "moe_ring_return_a2a", False)),
           lean_bf16_expert_out=bool(getattr(c, "moe_lean_bf16_expert_out", False)),
       )
-    if bool(getattr(c, "moe_ep_a2a_expert_layout", False)):
+    if not routed_impl and bool(getattr(c, "moe_ep_a2a_expert_layout", False)):
       moe_executor = dataclasses.replace(moe_executor, ep_a2a_expert_layout=True)
-    if bool(getattr(c, "moe_lean_dispatch", False)):
+    if not routed_impl and bool(getattr(c, "moe_lean_dispatch", False)):
       moe_executor = dataclasses.replace(
           moe_executor,
           lean_dispatch=True,
@@ -2851,6 +3018,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
         gate_up_3d=bool(getattr(c, "moe_gate_up_3d", False)),
         fsdp_on_experts=bool(getattr(c, "moe_fsdp_on_experts", False)),
         debug_balanced_routing=bool(getattr(c, "moe_debug_balanced_routing", False)),
+        routed_impl_config=c if routed_impl else None,
     )
     self.ple = build_ple_layer(c, layer_idx, sharding=sharding_obj, rngs=rngs) if include_ple else None
 
@@ -3574,6 +3742,12 @@ class Qwen3_8FlashNextModel(nnx.Module):
   ):
     self.config, self.mesh, self.quant_mode = config, mesh, quant_mode
     self.sharding = sharding or DefaultSharding()
+    routed_ctx = routed_moe_mesh(mesh) if bool(getattr(config, "qwen_moe_routed_impl", False)) else contextlib.nullcontext()
+    with routed_ctx:
+      self._build_layers(config, sharding, rngs)
+
+  def _build_layers(self, config: Any, sharding: Sharding | None, rngs: nnx.Rngs) -> None:
+    """Builds the decoder, lm_head and the MTP block."""
     self.decoder = Qwen3_8Decoder(config, sharding=sharding, rngs=rngs)
     self.lm_head = nnx.Linear(
         self.decoder.emb_dim,

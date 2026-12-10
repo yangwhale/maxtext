@@ -135,6 +135,8 @@ validate_moe_config = _m3_moe.validate_moe_config
 def validate_model_moe_config(config, *, mesh=None) -> None:
   """Validates MoE config for driver entrypoints, enforcing backend checks on `MoEExecutor` models."""
   model_name = getattr(config, "model_name", None)
+  if bool(getattr(config, "qwen_moe_routed_impl", False)):
+    return  # Routed experts run on layers/moe.py RoutedMoE, which validates its own settings.
   _m3_moe.validate_moe_config(
       config,
       check_executor_backend=model_name in MODEL_MOE_EXECUTOR_SUPPORT,

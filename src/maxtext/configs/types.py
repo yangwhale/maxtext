@@ -2810,6 +2810,16 @@ class Qwen3_8FlashNext(BaseModel):
           " the compute dtype (no float32 copies of the residual are saved or re-read in the backward pass)."
       ),
   )
+  qwen_moe_routed_impl: bool = Field(
+      False,
+      description=(
+          "Qwen3.8 (m3): run the routed experts through layers/moe.py RoutedMoE.sparse_matmul (the legacy MaxText"
+          " sparse-matmul path: ring of experts, TC ragged kernels, ragged_buffer_factor, ...) instead of the m3"
+          " MoEExecutor. The Qwen router (float32 softmax, top-k, renormalized) and the gated shared expert are"
+          " unchanged. Expert weights are stored as RoutedMoE's wi_0 / wi_1 / wo with its logical axes, so"
+          " checkpoints of the default layout do not load into this layout."
+      ),
+  )
   gdn_inverse_precision: Literal["highest", "high"] = Field(
       "highest",
       description="Qwen3.8 GDN: precision of the block-doubling (I + S)^-1 matmuls (highest: float32; high: 3 bf16 passes).",
