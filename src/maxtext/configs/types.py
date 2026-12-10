@@ -2820,6 +2820,14 @@ class Qwen3_8FlashNext(BaseModel):
           " checkpoints of the default layout do not load into this layout."
       ),
   )
+  gdn_two_phase_batched_precision: str = Field(
+      "",
+      description=(
+          "Qwen3.8 GDN with gdn_two_phase: precision of the matmuls batched over chunks (outputs and their"
+          " gradients; '' = same as gdn_matmul_precision, else highest / high / default). The state recurrence keeps"
+          " gdn_matmul_precision."
+      ),
+  )
   gdn_inverse_precision: Literal["highest", "high"] = Field(
       "highest",
       description="Qwen3.8 GDN: precision of the block-doubling (I + S)^-1 matmuls (highest: float32; high: 3 bf16 passes).",

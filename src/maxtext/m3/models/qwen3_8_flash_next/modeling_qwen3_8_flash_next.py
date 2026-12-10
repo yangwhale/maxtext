@@ -510,29 +510,36 @@ def _gdn_two_phase_states(kc, u, kd, dl, s0, prec):
   return s_last, states, v
 
 
+def _gdn_prec_pair(prec):
+  """`prec` is one precision for everything or a (scan, batched) pair."""
+  return prec if isinstance(prec, tuple) else (prec, prec)
+
+
 def _gdn_two_phase_fwd(qg, qkm, kc, u, kd, dl, s0, prec):
-  _, states, v = _gdn_two_phase_states(kc, u, kd, dl, s0, prec)
-  o = _gdn_mm(qg, states, prec) + _gdn_mm(qkm, v, prec)
+  ps, pb = _gdn_prec_pair(prec)
+  _, states, v = _gdn_two_phase_states(kc, u, kd, dl, s0, ps)
+  o = _gdn_mm(qg, states, pb) + _gdn_mm(qkm, v, pb)
   return o, (qg, qkm, kc, kd, dl, states, v)
 
 
 def _gdn_two_phase_bwd(prec, res, d_o):
   qg, qkm, kc, kd, dl, states, v = res
+  ps, pb = _gdn_prec_pair(prec)
   d_o = d_o.astype(jnp.float32)
-  d_qg = _gdn_mm(d_o, _gdn_t(states), prec)
-  d_qkm = _gdn_mm(d_o, _gdn_t(v), prec)
-  d_v_out = _gdn_mm(_gdn_t(qkm), d_o, prec)
-  d_s_out = _gdn_mm(_gdn_t(qg), d_o, prec) - _gdn_mm(_gdn_t(kc), d_v_out, prec)
+  d_qg = _gdn_mm(d_o, _gdn_t(states), pb)
+  d_qkm = _gdn_mm(d_o, _gdn_t(v), pb)
+  d_v_out = _gdn_mm(_gdn_t(qkm), d_o, pb)
+  d_s_out = _gdn_mm(_gdn_t(qg), d_o, pb) - _gdn_mm(_gdn_t(kc), d_v_out, pb)
 
   def step(carry, xs):  # carry = dL/dS_{n+1}
     d_s_out_n, kc_n, kd_n, dl_n = xs
-    g_n = d_s_out_n + carry * dl_n[..., None, None] - _gdn_mm(_gdn_t(kc_n), _gdn_mm(kd_n, carry, prec), prec)
+    g_n = d_s_out_n + carry * dl_n[..., None, None] - _gdn_mm(_gdn_t(kc_n), _gdn_mm(kd_n, carry, ps), ps)
     return g_n, carry
 
   d_s0, h = jax.lax.scan(step, jnp.zeros_like(states[0]), (d_s_out, kc, kd, dl), reverse=True)
-  d_v = d_v_out + _gdn_mm(kd, h, prec)
-  d_kc = -_gdn_mm(d_v, _gdn_t(states), prec)
-  d_kd = _gdn_mm(v, _gdn_t(h), prec)
+  d_v = d_v_out + _gdn_mm(kd, h, pb)
+  d_kc = -_gdn_mm(d_v, _gdn_t(states), pb)
+  d_kd = _gdn_mm(v, _gdn_t(h), pb)
   d_dl = jnp.sum(states * h, axis=(-1, -2))
   return d_qg, d_qkm, d_kc, d_v, d_kd, d_dl, d_s0
 
@@ -560,6 +567,7 @@ def jax_chunk_gated_delta_rule(
     matmul_precision: str = "highest",
     two_phase: bool = False,
     inverse_precision: str = "highest",
+    output_precision: str | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
   """Chunked Gated DeltaNet forward pass in float32 with sequence boundaries.
 
@@ -667,7 +675,8 @@ def jax_chunk_gated_delta_rule(
     else:
       kd = k_v * jnp.exp(g_cumsum[..., -1:] - g_cumsum)[..., None]
     cm = lambda x: jnp.moveaxis(x, 2, 0)
-    core_chunks = _gdn_two_phase_core(cm(qg), cm(qkm), cm(k_cumdecay), cm(v_inv), cm(kd), cm(dl), init_state, prec)
+    core_prec = (prec, _GDN_PRECISIONS[output_precision]) if output_precision else prec
+    core_chunks = _gdn_two_phase_core(cm(qg), cm(qkm), cm(k_cumdecay), cm(v_inv), cm(kd), cm(dl), init_state, core_prec)
     if valid_c is not None:
       core_chunks = jnp.where(cm(valid_c)[..., None], core_chunks, 0.0)
     final_state = None
@@ -1157,11 +1166,13 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
       pallas_backward: bool = True,
       two_phase: bool = False,
       inverse_precision: str = "highest",
+      output_precision: str | None = None,
       rngs: nnx.Rngs,
   ):
     sharding_obj = sharding or DefaultSharding()
     self.two_phase = two_phase
     self.inverse_precision = inverse_precision
+    self.output_precision = output_precision
     if kernel not in ("jax", "pallas", "tokamax"):
       raise ValueError(f"Expected kernel in ('jax', 'pallas', 'tokamax'), got {kernel!r}.")
     self.kernel, self.sharding, self.kda_max_segments = kernel, sharding_obj, kda_max_segments
@@ -1312,6 +1323,7 @@ class Qwen3_8GatedDeltaNet(nnx.Module):
           matmul_precision=self.matmul_precision,
           two_phase=self.two_phase,
           inverse_precision=self.inverse_precision,
+          output_precision=self.output_precision,
       )
     core_normed = self.norm(core_attn_out, z).reshape(b, s, self.value_dim)
     out = checkpoint_name(self.out_proj(core_normed), "out_proj")
@@ -2973,6 +2985,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           pallas_backward=bool(getattr(c, "gdn_pallas_backward", True)),
           two_phase=bool(getattr(c, "gdn_two_phase", False)),
           inverse_precision=str(getattr(c, "gdn_inverse_precision", "highest")),
+          output_precision=(getattr(c, "gdn_two_phase_batched_precision", "") or None),
       )
     else:
       self.self_attn = Qwen3_8SparseAttention(
