@@ -2840,13 +2840,16 @@ class Qwen3_8FlashNext(BaseModel):
           " over all chunks. Same math, different association of the float32 products."
       ),
   )
-  gdn_kernel: Literal["jax", "pallas", "tokamax"] = Field(
+  gdn_kernel: Literal["jax", "pallas", "tokamax", "tokamax_gdn"] = Field(
       "jax",
       description=(
           "Qwen3.8 GDN chunk recurrence implementation: 'jax' (pure-JAX lax.scan over chunks), 'pallas' (Pallas"
           " TPU forward and backward kernels with the same masks and float32 math; see gdn_pallas_backward) or"
           " 'tokamax' (Tokamax KDA Mosaic forward+backward with the gate broadcast over key channels; packed"
-          " sequences must have padding only at the row tail and at most gdn_kda_max_segments documents per row)."
+          " sequences must have padding only at the row tail and at most gdn_kda_max_segments documents per row) or"
+          " 'tokamax_gdn' (vendored Tokamax gated_delta_net Mosaic forward+backward: native GQA, packed segment ids"
+          " with inner padding, see kernels/attention/third_party_gdn; bfloat16 inputs unless"
+          " gdn_matmul_precision='highest')."
           " Non-'jax' kernels cover training/prefill without initial or final recurrent state and fall back to"
           " 'jax' otherwise."
       ),
@@ -2856,6 +2859,10 @@ class Qwen3_8FlashNext(BaseModel):
       description=(
           "gdn_kernel='pallas': use the Pallas backward kernel (True) or the VJP of the pure-JAX path (False)."
       ),
+  )
+  gdn_tokamax_two_pass_bf16: bool = Field(
+      False,
+      description="gdn_kernel='tokamax_gdn': Newton-Schulz refined bfloat16 triangular inverse with float32 residuals.",
   )
   gdn_kda_max_segments: int = Field(
       64, gt=0, description="Static upper bound on packed documents per row for gdn_kernel='tokamax'."
