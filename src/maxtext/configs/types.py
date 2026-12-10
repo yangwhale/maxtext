@@ -2891,6 +2891,13 @@ class Qwen3_8FlashNext(BaseModel):
           " dispatch / combine row shuffles (no scatter-add in the backward)."
       ),
   )
+  moe_lean_bf16_expert_out: bool = Field(
+      False,
+      description=(
+          "With moe_lean_dispatch: the down-projection grouped matmul outputs bfloat16 rows instead of float32"
+          " (the weighted combine still accumulates in float32). Halves the [T*k, D] expert-output buffers."
+      ),
+  )
   moe_gate_up_3d: bool = Field(
       False,
       description=(

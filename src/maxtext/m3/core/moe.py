@@ -350,6 +350,9 @@ class MoEExecutor:
   # validity masks are dropped, slots are ordered expert-slot-major (`j * T + t`) so the combine reshape is a
   # free view, and the dispatch / combine row shuffles get gather-only VJPs (no scatter-add in the backward).
   lean_dispatch: bool = False
+  # lean_dispatch only: the down-projection grouped matmul writes its rows in the activation dtype (bfloat16)
+  # instead of float32; the weighted combine over the k slots still accumulates in float32.
+  lean_bf16_expert_out: bool = False
 
   def __post_init__(self) -> None:
     _validate_dropless_buffer_factor(self.dropless_buffer_factor)
@@ -1620,7 +1623,7 @@ def _sharded_grouped(
           matmul_fn=lean_mm,
           activation=activation,
           swiglu_limit=swiglu_limit,
-          out_dtype=_COMBINE_DTYPE,
+          out_dtype=sorted_x.dtype if executor.lean_bf16_expert_out else _COMBINE_DTYPE,
       )
       combined = _lean_combine_rows(expert_out, flat_w_km, perm, inv_perm, num_tokens)
       if tp_axes:
