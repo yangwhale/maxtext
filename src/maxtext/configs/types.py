@@ -2907,6 +2907,13 @@ class Qwen3_8FlashNext(BaseModel):
           " moe_gate_up_3d and moe_fsdp_on_experts."
       ),
   )
+  moe_ep_a2a_expert_layout: bool = Field(
+      False,
+      description=(
+          "m3 MoE, EP > 1 without moe_ring_ep: keep the expert weights in the moe_fsdp_on_experts layout on the"
+          " ragged all-to-all path (gather over FSDP only inside the shard_map, renumber expert ids owner-major)."
+      ),
+  )
   moe_ring_buffer_factor: float = Field(
       2.0,
       description=(

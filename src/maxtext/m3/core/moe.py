@@ -359,6 +359,11 @@ class MoEExecutor:
   # FSDP group. `ring_buffer_factor` bounds the rows one rank handles to factor * (local tokens * top_k); if a
   # step routes more than that to one rank the layer output is poisoned with NaN instead of silently dropping.
   ring_ep: bool = False
+  # EP > 1 on the ragged all-to-all path with the same expert-weight layout as ring_ep (FSDP on the expert axis,
+  # EP axis minor-most): weights are all-gathered only over the FSDP axes inside the shard_map and expert ids are
+  # renumbered to owner-major order, instead of resharding the stored weights to (experts over EP, embed over
+  # FSDP) on every call.
+  ep_a2a_expert_layout: bool = False
   ring_buffer_factor: float = 2.0
   ring_combine_f32: bool = True
 
@@ -1361,7 +1366,7 @@ def _ring_ep_local(
 
   cap = _align_up(max(1, int(math.ceil(num_slots * buffer_factor))), 128)
   r = jnp.arange(cap, dtype=jnp.int32)
-  p_r = jnp.minimum(jnp.searchsorted(cum, r, side="right"), ep_size - 1).astype(jnp.int32)
+  p_r = jnp.minimum(jnp.searchsorted(cum, r, side="right", method="compare_all"), ep_size - 1).astype(jnp.int32)
   src = st_p[p_r] + (r - (cum[p_r] - n_p[p_r]))
   valid_r = r < total
   src = jnp.where(valid_r, src, 0)
@@ -1652,9 +1657,12 @@ def _sharded_grouped(
 
   ring_gather_axes: tuple[str, ...] = ()
   ring_experts_per_shard = 0
-  if executor.ring_ep:
+  expert_layout = executor.ring_ep or executor.ep_a2a_expert_layout
+  if expert_layout:
     if ep_size <= 1 or not fused or is_4d_fused or tp_size != 1:
-      raise ValueError("ring_ep needs EP > 1, fused 3D gate_up_proj (moe_gate_up_3d) and no tensor parallelism.")
+      raise ValueError(
+          "ring_ep / ep_a2a_expert_layout need EP > 1, fused 3D gate_up_proj (moe_gate_up_3d) and no tensor parallelism."
+      )
     # Expert weights are FSDP-sharded on the expert axis (moe_fsdp_on_experts): dim 0 over the weight `embed`
     # axes, whose minor-most axis must be the EP axis.
     dim0_axes = tuple(
@@ -1695,7 +1703,13 @@ def _sharded_grouped(
     return (w_gu, w_dn)
 
   def per_device(x_sh: jax.Array, weights_sh: jax.Array, indices_sh: jax.Array, *proj_sh: jax.Array) -> jax.Array:
-    if executor.ring_ep:
+    if expert_layout:
+      if executor.ep_a2a_expert_layout and not executor.ring_ep:
+        # Owner-major expert ids: rank e's experts (shards s = f * EP + e, gathered in f order) become
+        # e * e_loc + (s // EP) * c + g % c, so the all-to-all path's contiguous ownership holds.
+        c_sh = ring_experts_per_shard
+        shard_ids = indices_sh // c_sh
+        indices_sh = (shard_ids % ep_size) * e_loc + (shard_ids // ep_size) * c_sh + indices_sh % c_sh
       if ring_gather_axes:
         proj_sh = tuple(jax.lax.all_gather(w, ring_gather_axes, axis=0, tiled=True) for w in proj_sh)
     elif fsdp_names:

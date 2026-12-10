@@ -2806,6 +2806,8 @@ class Qwen3_8DecoderLayer(nnx.Module):
           ring_combine_f32=bool(getattr(c, "moe_ring_combine_f32", True)),
           lean_bf16_expert_out=bool(getattr(c, "moe_lean_bf16_expert_out", False)),
       )
+    if bool(getattr(c, "moe_ep_a2a_expert_layout", False)):
+      moe_executor = dataclasses.replace(moe_executor, ep_a2a_expert_layout=True)
     if bool(getattr(c, "moe_lean_dispatch", False)):
       moe_executor = dataclasses.replace(
           moe_executor,
