@@ -2875,6 +2875,14 @@ class Qwen3_8FlashNext(BaseModel):
           " all-gathered weights come out in the layout the grouped matmul consumes."
       ),
   )
+  moe_lean_dispatch: bool = Field(
+      False,
+      description=(
+          "m3 MoE, single expert shard (EP 1), no capacity or buffer truncation: drop the validity masks, order"
+          " routed slots expert-slot-major so the combine is a free reshape, and use gather-only VJPs for the"
+          " dispatch / combine row shuffles (no scatter-add in the backward)."
+      ),
+  )
   moe_gate_up_3d: bool = Field(
       False,
       description=(

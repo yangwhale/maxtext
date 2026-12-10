@@ -2677,6 +2677,8 @@ class Qwen3_8DecoderLayer(nnx.Module):
       )
     self.mlp_hyper_connection = Qwen3_8GatedResidual(use_combine=True, **hc_kw)
     moe_executor = m3_moe.moe_from_config(c, sharding_obj)
+    if bool(getattr(c, "moe_lean_dispatch", False)):
+      moe_executor = dataclasses.replace(moe_executor, lean_dispatch=True)
     self.mlp = Qwen3_8SparseMoeBlock(
         emb_dim=emb,
         shared_expert_intermediate_size=int(c.mlp_dim),

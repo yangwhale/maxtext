@@ -110,7 +110,14 @@ def _pallas_matmul_precision_context(dtype: Any, *, force_fp32: bool = False) ->
   return contextlib.nullcontext()
 
 
-@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6))
+def _mask_rows(valid_rows: jax.Array | None, x: jax.Array) -> jax.Array:
+  """Zeroes rows past the valid prefix; identity when every row is valid (`valid_rows is None`)."""
+  if valid_rows is None:
+    return x
+  return jnp.where(valid_rows, x, jnp.zeros((), dtype=x.dtype))
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6, 7))
 def _pallas_grouped_matmul(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -119,13 +126,18 @@ def _pallas_grouped_matmul(
     is_tpu: bool,
     out_dtype: Any,
     precision: jax.lax.Precision | None = None,
+    rows_all_valid: bool = False,
 ) -> jax.Array:
-  """Runs grouped matmul `lhs @ rhs[g]` on the TPU `gmm_v2` backend."""
+  """Runs grouped matmul `lhs @ rhs[g]` on the TPU `gmm_v2` backend.
+
+  `rows_all_valid=True` asserts `sum(group_sizes) == lhs.shape[0]` (dropless, unpadded rows) and skips the
+  valid-prefix masks.
+  """
   eff_prec = _matmul_precision(lhs.dtype) if precision is None else precision
   group_sizes_i32 = group_sizes.astype(jnp.int32)
   valid_count = jnp.sum(group_sizes_i32)
-  valid_rows = (jnp.arange(lhs.shape[0], dtype=jnp.int32) < valid_count)[:, None]
-  lhs_safe = jnp.where(valid_rows, lhs, jnp.zeros((), dtype=lhs.dtype))
+  valid_rows = None if rows_all_valid else (jnp.arange(lhs.shape[0], dtype=jnp.int32) < valid_count)[:, None]
+  lhs_safe = _mask_rows(valid_rows, lhs)
 
   if backend_kind == "gmm_v2":
     if not is_tpu:
@@ -136,7 +148,7 @@ def _pallas_grouped_matmul(
           precision=eff_prec,
           preferred_element_type=jnp.float32,
       ).astype(out_dtype)
-      return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
+      return _mask_rows(valid_rows, out)
 
     from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2  # pylint: disable=import-outside-toplevel
 
@@ -158,7 +170,7 @@ def _pallas_grouped_matmul(
           maybe_quantize_lhs=False,
       )
     out = out_pad[:m, :n].astype(out_dtype)
-    return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
+    return _mask_rows(valid_rows, out)
 
   raise ValueError(f"Unsupported Pallas grouped matmul backend {backend_kind!r}.")
 
@@ -171,9 +183,10 @@ def _pallas_grouped_matmul_fwd(
     is_tpu: bool,
     out_dtype: Any,
     precision: jax.lax.Precision | None,
+    rows_all_valid: bool,
 ) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
   """Forward pass for `_pallas_grouped_matmul` custom VJP."""
-  out = _pallas_grouped_matmul(lhs, rhs, group_sizes, backend_kind, is_tpu, out_dtype, precision)
+  out = _pallas_grouped_matmul(lhs, rhs, group_sizes, backend_kind, is_tpu, out_dtype, precision, rows_all_valid)
   return out, (lhs, rhs, group_sizes.astype(jnp.int32))
 
 
@@ -182,6 +195,7 @@ def _pallas_grouped_matmul_bwd(
     is_tpu: bool,
     out_dtype: Any,
     precision: jax.lax.Precision | None,
+    rows_all_valid: bool,
     residuals: tuple[jax.Array, jax.Array, jax.Array],
     grad: jax.Array,
 ) -> tuple[jax.Array, jax.Array, None]:
@@ -191,8 +205,8 @@ def _pallas_grouped_matmul_bwd(
   m, k = lhs.shape
   num_groups, _, n = rhs.shape
   valid_count = jnp.sum(group_sizes)
-  valid_rows = (jnp.arange(m, dtype=jnp.int32) < valid_count)[:, None]
-  lhs_safe = jnp.where(valid_rows, lhs, jnp.zeros((), dtype=lhs.dtype))
+  valid_rows = None if rows_all_valid else (jnp.arange(m, dtype=jnp.int32) < valid_count)[:, None]
+  lhs_safe = _mask_rows(valid_rows, lhs)
 
   if backend_kind == "gmm_v2":
     if not is_tpu:
@@ -208,9 +222,9 @@ def _pallas_grouped_matmul_bwd(
           lhs_safe,
           rhs,
       )
-      grad_safe = jnp.where(valid_rows, grad.astype(out_dtype), jnp.zeros((), dtype=out_dtype))
+      grad_safe = _mask_rows(valid_rows, grad.astype(out_dtype))
       dlhs, drhs = vjp_fn(grad_safe)
-      dlhs = jnp.where(valid_rows, dlhs, jnp.zeros((), dtype=lhs.dtype))
+      dlhs = _mask_rows(valid_rows, dlhs)
       return dlhs, drhs, None
 
     from maxtext.kernels.megablox import pallas_mosaic_tpu_v2_gmm_kernel as gmm_v2  # pylint: disable=import-outside-toplevel
@@ -221,7 +235,7 @@ def _pallas_grouped_matmul_bwd(
     n_pad = _align_up(n, _TOKAMAX_KN_ALIGN)
     lhs_pad = jnp.pad(lhs_safe, ((0, m_pad - m), (0, k_pad - k)))
     rhs_pad = jnp.pad(rhs, ((0, 0), (0, k_pad - k), (0, n_pad - n)))
-    grad_safe = jnp.where(valid_rows, grad.astype(lhs.dtype), jnp.zeros((), dtype=lhs.dtype))
+    grad_safe = _mask_rows(valid_rows, grad.astype(lhs.dtype))
     grad_pad = jnp.pad(grad_safe, ((0, m_pad - m), (0, n_pad - n)))
     kernel_transpose_rhs = jax.dtypes.itemsize_bits(rhs_pad.dtype) >= 8
     dlhs_rhs = rhs_pad if kernel_transpose_rhs else rhs_pad.swapaxes(1, 2)
@@ -246,7 +260,7 @@ def _pallas_grouped_matmul_bwd(
           preferred_element_type=rhs_pad.dtype,
           tile_info=tgmm_v2.calculate_tgmm_tiling,
       )
-    dlhs = jnp.where(valid_rows, dlhs_pad[:m, :k].astype(lhs.dtype), jnp.zeros((), dtype=lhs.dtype))
+    dlhs = _mask_rows(valid_rows, dlhs_pad[:m, :k].astype(lhs.dtype))
     return dlhs, drhs_pad[:, :k, :n].astype(rhs.dtype), None
 
   raise ValueError(f"Unsupported Pallas grouped matmul backend {backend_kind!r}.")
@@ -264,6 +278,7 @@ def grouped_matmul(
     is_tpu: bool = False,
     preferred_element_type: Any = None,
     precision: jax.lax.Precision | None = None,
+    rows_all_valid: bool = False,
 ) -> jax.Array:
   """Grouped matmul dispatcher across `ragged_dot`, `gmm_v2`, and `tokamax`."""
   if backend not in ("ragged_dot", "gmm_v2", "tokamax"):
@@ -306,7 +321,7 @@ def grouped_matmul(
     out = out_pad[:m, :n].astype(out_dtype)
     return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
 
-  return _pallas_grouped_matmul(lhs, rhs, group_sizes_i32, backend, is_tpu, out_dtype, eff_prec)
+  return _pallas_grouped_matmul(lhs, rhs, group_sizes_i32, backend, is_tpu, out_dtype, eff_prec, rows_all_valid)
 
 
 # ==============================================================================
@@ -331,6 +346,10 @@ class MoEExecutor:
   # sharded over them and are all-gathered inside, so the backward reduce-scatters their gradient instead of
   # all-reducing a replicated copy (and the full-size gradient buffer is never materialized).
   weight_fsdp: MeshAxes = None
+  # Dropless single-shard (EP == 1, no capacity / buffer truncation) fast path: every routed slot is valid, so the
+  # validity masks are dropped, slots are ordered expert-slot-major (`j * T + t`) so the combine reshape is a
+  # free view, and the dispatch / combine row shuffles get gather-only VJPs (no scatter-add in the backward).
+  lean_dispatch: bool = False
 
   def __post_init__(self) -> None:
     _validate_dropless_buffer_factor(self.dropless_buffer_factor)
@@ -1208,6 +1227,55 @@ def _dense_fused(
   )
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _lean_dispatch_rows(x: jax.Array, perm: jax.Array, inv_perm: jax.Array, num_tokens: int) -> jax.Array:
+  """`x[perm % T]` for expert-slot-major slots `s = j * T + t`; backward is gather + sum over the k slots."""
+  return x[perm % num_tokens]
+
+
+def _lean_dispatch_rows_fwd(x, perm, inv_perm, num_tokens):
+  return x[perm % num_tokens], inv_perm
+
+
+def _lean_dispatch_rows_bwd(num_tokens, inv_perm, g):
+  top_k = g.shape[0] // num_tokens
+  g_slots = jnp.reshape(g[inv_perm].astype(jnp.float32), (top_k, num_tokens, g.shape[-1]))
+  return jnp.sum(g_slots, axis=0).astype(g.dtype), None, None
+
+
+_lean_dispatch_rows.defvjp(_lean_dispatch_rows_fwd, _lean_dispatch_rows_bwd)
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(4,))
+def _lean_combine_rows(
+    y: jax.Array, w_slots: jax.Array, perm: jax.Array, inv_perm: jax.Array, num_tokens: int
+) -> jax.Array:
+  """`sum_j w[j, t] * y[inv_perm[j * T + t]]` in float32; backward gathers by token instead of scattering."""
+  top_k = y.shape[0] // num_tokens
+  y_slots = jnp.reshape(y[inv_perm].astype(_COMBINE_DTYPE), (top_k, num_tokens, y.shape[-1]))
+  w = jnp.reshape(w_slots.astype(_COMBINE_DTYPE), (top_k, num_tokens, 1))
+  return jnp.sum(y_slots * w, axis=0)
+
+
+def _lean_combine_rows_fwd(y, w_slots, perm, inv_perm, num_tokens):
+  return _lean_combine_rows(y, w_slots, perm, inv_perm, num_tokens), (y, w_slots, perm, inv_perm)
+
+
+def _lean_combine_rows_bwd(num_tokens, res, g):
+  y, w_slots, perm, inv_perm = res
+  top_k = y.shape[0] // num_tokens
+  g32 = g.astype(_COMBINE_DTYPE)
+  # dy[s] = w[perm[s]] * g[perm[s] % T]   (rows of y are in expert-sorted order)
+  dy = (g32[perm % num_tokens] * w_slots.astype(_COMBINE_DTYPE)[perm][:, None]).astype(y.dtype)
+  # dw[j, t] = <g[t], y[inv_perm[j * T + t]]>
+  y_slots = jnp.reshape(y[inv_perm].astype(_COMBINE_DTYPE), (top_k, num_tokens, y.shape[-1]))
+  dw = jnp.sum(y_slots * g32[None], axis=-1).reshape(-1).astype(w_slots.dtype)
+  return dy, dw, None, None
+
+
+_lean_combine_rows.defvjp(_lean_combine_rows_fwd, _lean_combine_rows_bwd)
+
+
 def _run_local_expert_mlp(
     sorted_x: jax.Array,
     projections: tuple[jax.Array, ...],
@@ -1526,6 +1594,38 @@ def _sharded_grouped(
           expert_cap=expert_cap,
           prior_expert_counts=prior_exp,
       )
+
+    if (
+        ep_size == 1
+        and executor.lean_dispatch
+        and executor.capacity_factor <= 0.0
+        and executor.ragged_buffer_factor <= 0.0
+    ):
+      # Expert-slot-major slot order s = j * T + t; top-k indices are always in [0, num_experts) so every slot is
+      # routed (dropless) and no validity masks are needed.
+      flat_idx_km = jnp.reshape(jnp.transpose(jnp.reshape(indices_sh, (num_tokens, top_k))), (num_slots,)).astype(
+          jnp.int32
+      )
+      flat_w_km = jnp.reshape(jnp.transpose(jnp.reshape(weights_sh, (num_tokens, top_k))), (num_slots,))
+      perm = jnp.argsort(flat_idx_km, stable=True).astype(jnp.int32)
+      inv_perm = jnp.zeros((num_slots,), jnp.int32).at[perm].set(jnp.arange(num_slots, dtype=jnp.int32))
+      group_sizes = jnp.bincount(flat_idx_km, length=num_experts).astype(jnp.int32)
+      sorted_x = _lean_dispatch_rows(flat_x, perm, inv_perm, num_tokens)
+      lean_mm = functools.partial(matmul_fn, rows_all_valid=True)
+      expert_out = _run_local_expert_mlp(
+          sorted_x,
+          local_projs,
+          group_sizes,
+          fused=fused,
+          matmul_fn=lean_mm,
+          activation=activation,
+          swiglu_limit=swiglu_limit,
+          out_dtype=_COMBINE_DTYPE,
+      )
+      combined = _lean_combine_rows(expert_out, flat_w_km, perm, inv_perm, num_tokens)
+      if tp_axes:
+        combined = jax.lax.psum(combined, tp_axes)
+      return jnp.reshape(combined, (b_loc, seq_len, d_dim))
 
     if ep_size == 1:
       if executor.ragged_buffer_factor > 0.0:
