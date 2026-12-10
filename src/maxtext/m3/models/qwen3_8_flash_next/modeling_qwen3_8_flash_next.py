@@ -2123,6 +2123,7 @@ class Qwen3_8TopKRouter(nnx.Module):
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
       *,
+      debug_balanced_routing: bool = False,
       rngs: nnx.Rngs,
   ):
     self.num_experts = num_experts
@@ -2130,6 +2131,7 @@ class Qwen3_8TopKRouter(nnx.Module):
     self.norm_topk_prob = norm_topk_prob
     self.routed_scaling_factor = routed_scaling_factor
     self.dtype = dtype
+    self.debug_balanced_routing = debug_balanced_routing
     self.linear = nnx.Linear(
         emb_dim,
         num_experts,
@@ -2146,6 +2148,14 @@ class Qwen3_8TopKRouter(nnx.Module):
     router_top_value, router_indices = jax.lax.top_k(router_probs, self.num_experts_per_tok)
     if self.norm_topk_prob:
       router_top_value = router_top_value / jnp.sum(router_top_value, axis=-1, keepdims=True)
+    if self.debug_balanced_routing:
+      # Diagnostic only (changes the model): token n goes to experts (n * k + j) mod E with equal weights, so every
+      # expert gets the same number of rows. Measures the expert-parallel upper bound under perfectly balanced load.
+      lead = router_indices.shape[:-1]
+      n = jnp.arange(math.prod(lead), dtype=jnp.int32).reshape(lead)[..., None]
+      j = jnp.arange(self.num_experts_per_tok, dtype=jnp.int32)
+      router_indices = (n * self.num_experts_per_tok + j) % self.num_experts
+      router_top_value = jnp.full(router_top_value.shape, 1.0 / self.num_experts_per_tok, router_top_value.dtype)
     routing_weights = (router_top_value * self.routed_scaling_factor).astype(router_logits.dtype)
     return routing_weights, router_indices, router_probs
 
@@ -2169,6 +2179,7 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
       executor: m3_moe.MoEExecutor | None = None,
       gate_up_3d: bool = False,
       fsdp_on_experts: bool = False,
+      debug_balanced_routing: bool = False,
       rngs: nnx.Rngs,
   ):
     if shared_expert_intermediate_size <= 0:
@@ -2190,6 +2201,7 @@ class Qwen3_8SparseMoeBlock(nnx.Module):
         routed_scaling_factor=routed_scaling_factor,
         dtype=dtype,
         weight_dtype=weight_dtype,
+        debug_balanced_routing=debug_balanced_routing,
         rngs=rngs,
     )
     self.experts = Qwen3_8Experts(
@@ -2838,6 +2850,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
         executor=moe_executor,
         gate_up_3d=bool(getattr(c, "moe_gate_up_3d", False)),
         fsdp_on_experts=bool(getattr(c, "moe_fsdp_on_experts", False)),
+        debug_balanced_routing=bool(getattr(c, "moe_debug_balanced_routing", False)),
     )
     self.ple = build_ple_layer(c, layer_idx, sharding=sharding_obj, rngs=rngs) if include_ple else None
 

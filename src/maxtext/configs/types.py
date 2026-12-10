@@ -2887,6 +2887,13 @@ class Qwen3_8FlashNext(BaseModel):
           " all-gathered weights come out in the layout the grouped matmul consumes."
       ),
   )
+  moe_debug_balanced_routing: bool = Field(
+      False,
+      description=(
+          "Qwen3.8 diagnostic (changes the model): route token n to experts (n * k + j) mod E with equal weights so"
+          " every expert gets the same load; for measuring expert-parallel upper bounds only."
+      ),
+  )
   moe_lean_dispatch: bool = Field(
       False,
       description=(
