@@ -2804,6 +2804,7 @@ class Qwen3_8DecoderLayer(nnx.Module):
           ring_ep=True,
           ring_buffer_factor=float(getattr(c, "moe_ring_buffer_factor", 2.0)),
           ring_combine_f32=bool(getattr(c, "moe_ring_combine_f32", True)),
+          ring_return_a2a=bool(getattr(c, "moe_ring_return_a2a", False)),
           lean_bf16_expert_out=bool(getattr(c, "moe_lean_bf16_expert_out", False)),
       )
     if bool(getattr(c, "moe_ep_a2a_expert_layout", False)):

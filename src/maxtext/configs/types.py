@@ -2921,6 +2921,13 @@ class Qwen3_8FlashNext(BaseModel):
           " routes more than that to one rank yields NaN (never silently drops tokens)."
       ),
   )
+  moe_ring_return_a2a: bool = Field(
+      False,
+      description=(
+          "moe_ring_ep: send the expert rows (and, in the backward, the dispatch row gradients) back to their source"
+          " devices with a ragged all-to-all instead of scatter-adding into [EP * T, D] and reduce-scattering."
+      ),
+  )
   moe_ring_combine_f32: bool = Field(
       True,
       description="moe_ring_ep: reduce-scatter the partial expert outputs in float32 (False: activation dtype).",

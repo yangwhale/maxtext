@@ -366,6 +366,9 @@ class MoEExecutor:
   ep_a2a_expert_layout: bool = False
   ring_buffer_factor: float = 2.0
   ring_combine_f32: bool = True
+  # ring_ep: return the expert rows to their source devices with a ragged all-to-all (and the dispatch gradient
+  # likewise) instead of scatter-adding them into [EP * T, D] and reduce-scattering; no scatter-add anywhere.
+  ring_return_a2a: bool = False
 
   def __post_init__(self) -> None:
     _validate_dropless_buffer_factor(self.dropless_buffer_factor)
@@ -1311,6 +1314,33 @@ def _gather_rows_f32_bwd_bwd(num_rows, res, g):
 _gather_rows_f32_bwd.defvjp(_gather_rows_f32_bwd_fwd, _gather_rows_f32_bwd_bwd)
 
 
+@functools.partial(jax.custom_vjp, nondiff_argnums=(5, 6, 7))
+def _ring_dispatch_rows(flat_x, rows_tok, inv_order, inv_perm, cnt_t, ep_axis, num_tokens, is_tpu):
+  """x_all = all_gather(flat_x over EP); returns x_all[rows_tok]. The VJP sends the row gradients back to their
+  source devices with a ragged all-to-all and sums each token's k slots there (no scatter-add, no reduce-scatter)."""
+  x_all = jax.lax.all_gather(flat_x, ep_axis, axis=0, tiled=True)
+  return x_all[rows_tok]
+
+
+def _ring_dispatch_rows_fwd(flat_x, rows_tok, inv_order, inv_perm, cnt_t, ep_axis, num_tokens, is_tpu):
+  out = _ring_dispatch_rows(flat_x, rows_tok, inv_order, inv_perm, cnt_t, ep_axis, num_tokens, is_tpu)
+  return out, (inv_order, inv_perm, cnt_t)
+
+
+def _ring_dispatch_rows_bwd(ep_axis, num_tokens, is_tpu, res, g):
+  inv_order, inv_perm, cnt_t = res
+  num_slots = inv_perm.shape[0]
+  top_k = num_slots // num_tokens
+  me = jax.lax.axis_index(ep_axis)
+  g_seg = g[inv_order]
+  back = _ep_ragged_exchange(g_seg, num_slots, cnt_t, me, ep_axis, is_tpu=is_tpu)  # source perm order
+  g_slots = jnp.reshape(back[inv_perm].astype(jnp.float32), (top_k, num_tokens, g.shape[-1]))
+  return jnp.sum(g_slots, axis=0).astype(g.dtype), None, None, None, None
+
+
+_ring_dispatch_rows.defvjp(_ring_dispatch_rows_fwd, _ring_dispatch_rows_bwd)
+
+
 def _ring_ep_local(
     flat_x: jax.Array,
     indices_sh: jax.Array,
@@ -1324,6 +1354,8 @@ def _ring_ep_local(
     buffer_factor: float,
     combine_f32: bool,
     bf16_expert_out: bool,
+    return_a2a: bool,
+    is_tpu: bool,
     fused: bool,
     matmul_fn: Callable[..., jax.Array],
     activation: Callable[[jax.Array], jax.Array],
@@ -1378,7 +1410,14 @@ def _ring_ep_local(
   rows_w = w_r[order]
   group_sizes = jnp.bincount(key_r, length=e_loc + 1)[:e_loc].astype(jnp.int32)
 
-  xs = _gather_rows_f32_bwd(x_all, rows_tok, ep_size * num_tokens)
+  if return_a2a:
+    # Peer-segment position of each sorted row (inverse of `order`), and the return counts [owner, peer].
+    inv_order = jnp.zeros((cap,), jnp.int32).at[order].set(jnp.arange(cap, dtype=jnp.int32))
+    inv_perm = jnp.zeros((num_slots,), jnp.int32).at[perm].set(jnp.arange(num_slots, dtype=jnp.int32))
+    cnt_t = jnp.transpose(cnt_all)
+    xs = _ring_dispatch_rows(flat_x, rows_tok, inv_order, inv_perm, cnt_t, ep_axis, num_tokens, is_tpu)
+  else:
+    xs = _gather_rows_f32_bwd(x_all, rows_tok, ep_size * num_tokens)
   expert_out = _run_local_expert_mlp(
       xs,
       local_projs,
@@ -1389,6 +1428,13 @@ def _ring_ep_local(
       swiglu_limit=swiglu_limit,
       out_dtype=xs.dtype if bf16_expert_out else _COMBINE_DTYPE,
   )
+  if return_a2a:
+    me_ = jax.lax.axis_index(ep_axis)
+    y_seg = expert_out[inv_order]
+    back = _ep_ragged_exchange(y_seg, num_slots, cnt_t, me_, ep_axis, is_tpu=is_tpu)  # this device's perm order
+    out = _lean_combine_rows(back, w_km, perm, inv_perm, num_tokens)
+    overflow = jax.lax.pmax(total, ep_axis) > cap
+    return jnp.where(overflow, jnp.full((), jnp.nan, out.dtype), out)
   contrib = expert_out.astype(_COMBINE_DTYPE) * rows_w.astype(_COMBINE_DTYPE)[:, None]
   out_all = jnp.zeros((ep_size * num_tokens, d_dim), _COMBINE_DTYPE).at[rows_tok].add(contrib)
   if not combine_f32:
@@ -1841,6 +1887,8 @@ def _sharded_grouped(
           buffer_factor=executor.ring_buffer_factor,
           combine_f32=executor.ring_combine_f32,
           bf16_expert_out=executor.lean_bf16_expert_out,
+          return_a2a=executor.ring_return_a2a,
+          is_tpu=is_tpu,
           fused=fused,
           matmul_fn=matmul_fn,
           activation=activation,
