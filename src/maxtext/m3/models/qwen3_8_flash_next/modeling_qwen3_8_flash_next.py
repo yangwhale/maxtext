@@ -56,6 +56,7 @@ from maxtext.m3.core.sharding import DefaultSharding, Sharding, param_metadata
 from maxtext.m3.models.qwen3_8_flash_next import block_sparse_attention as _qsa_bsa
 from maxtext.m3.models.qwen3_8_flash_next import gdn_boundary
 from maxtext.m3.models.qwen3_8_flash_next import gdn_pallas
+from maxtext.m3.models.qwen3_8_flash_next import hc_pallas
 from maxtext.m3.models.qwen3_8_flash_next.block_sparse_attention import (
     compute_qsa_doc_start as _compute_qsa_doc_start,
     get_batch_mesh_axes,
@@ -302,11 +303,17 @@ class Qwen3_8GatedResidual(nnx.Module):
       dtype: Any = jnp.bfloat16,
       weight_dtype: Any = jnp.bfloat16,
       fused: bool = False,
+      kernel: str = "jax",
+      sharding: Sharding | None = None,
       rngs: nnx.Rngs,
   ):
+    if kernel not in ("jax", "pallas"):
+      raise ValueError(f"Unsupported hyper-connection kernel: {kernel!r}.")
     self.emb_dim, self.hc_count = emb_dim, hc_count
     self.hc_lowrank, self.use_combine = hc_lowrank, use_combine
-    self.fused, self.eps = fused, eps
+    # The Pallas kernel replaces the pre-block mix; `combine` uses the fused (2-D slice) formulation with it.
+    self.kernel, self.sharding = kernel, sharding
+    self.fused, self.eps = fused or kernel == "pallas", eps
     self.dtype, self.weight_dtype = dtype, weight_dtype
 
     hc_dim = hc_count * emb_dim
@@ -334,6 +341,18 @@ class Qwen3_8GatedResidual(nnx.Module):
 
   def _fused_pre(self, hyper_input: jax.Array, *, with_inject: bool) -> tuple[jax.Array, jax.Array | None]:
     lin = self.input_mix_weight_down
+    if self.kernel == "pallas":
+      return hc_pallas.hc_pre_pallas(
+          hyper_input,
+          self.hc_norm.scale[...],
+          lin.kernel[...],
+          self.input_mix_weight_up.kernel[...],
+          self.block_inject_weight.kernel[...] if with_inject else None,
+          hc_count=self.hc_count,
+          eps=float(self.eps),
+          dtype=jnp.dtype(lin.dtype),
+          sharding=self.sharding,
+      )
     cfg = (self.hc_count, self.emb_dim, float(self.eps), jnp.dtype(lin.dtype), lin.precision, with_inject)
     w_inject = self.block_inject_weight.kernel[...] if with_inject else None
     return _hc_pre(
@@ -3032,6 +3051,8 @@ class Qwen3_8DecoderLayer(nnx.Module):
         "hc_count": int(c.hc_count),
         "hc_lowrank": int(c.hc_lowrank),
         "fused": bool(getattr(c, "hc_fused", False)),
+        "kernel": str(getattr(c, "hc_kernel", "jax")),
+        "sharding": sharding or DefaultSharding(),
         **ckw,
     }
     sharding_obj = sharding or DefaultSharding()
@@ -3493,6 +3514,8 @@ class Qwen3_8MTPBlock(nnx.Module):
         dtype=dt,
         weight_dtype=wdt,
         fused=bool(getattr(config, "hc_fused", False)),
+        kernel=str(getattr(config, "hc_kernel", "jax")),
+        sharding=sharding,
         rngs=rngs,
     )
 
@@ -3763,6 +3786,8 @@ class Qwen3_8Decoder(nnx.Module):
         dtype=self.dtype,
         weight_dtype=self.weight_dtype,
         fused=bool(getattr(config, "hc_fused", False)),
+        kernel=str(getattr(config, "hc_kernel", "jax")),
+        sharding=sharding,
         rngs=rngs,
     )
 

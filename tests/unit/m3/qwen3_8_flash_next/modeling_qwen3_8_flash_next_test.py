@@ -242,6 +242,45 @@ class Qwen3_8HyperConnectionTest(absltest.TestCase):
     jax_out = np.array(modeling_qwen3_8_flash_next.l2norm(jnp.array(x)))
     np.testing.assert_allclose(jax_out, pt_out, rtol=1e-6, atol=1e-6)
 
+  def test_hc_kernel_pallas_matches_reference(self):
+    """hc_kernel=pallas (interpret mode off TPU) matches the reference path in float32: outputs and all grads."""
+    emb, k, rank = 32, 4, 8
+
+    def build(kernel, use_combine):
+      m = modeling_qwen3_8_flash_next.Qwen3_8GatedResidual(
+          emb, k, rank, use_combine=use_combine, dtype=jnp.float32, weight_dtype=jnp.float32, kernel=kernel,
+          rngs=nnx.Rngs(0),
+      )
+      m.hc_norm.scale[...] = 0.3 * jax.random.normal(jax.random.key(1), m.hc_norm.scale.shape, jnp.float32)
+      return m
+
+    # 2 x 13 tokens: not a multiple of the token block, exercises the padding.
+    keys = jax.random.split(jax.random.key(2), 3)
+    x = 2.0 * jax.random.normal(keys[0], (2, 13, k * emb), jnp.float32)
+    cm = jax.random.normal(keys[1], (2, 13, emb), jnp.float32)
+    ci = jax.random.normal(keys[2], (2, 13, k), jnp.float32)
+    for use_combine in (True, False):
+
+      def loss(m, x, use_combine=use_combine):
+        if use_combine:
+          mixed, inj = m.before_block(x)
+          return jnp.sum(mixed * cm) + jnp.sum(inj * ci), (mixed, inj)
+        mixed = m.mix_input(x)
+        return jnp.sum(mixed * cm), (mixed,)
+
+      results = []
+      for kernel in ("jax", "pallas"):
+        m = build(kernel, use_combine)
+        (_, outs), (gm, gx) = nnx.value_and_grad(loss, argnums=(0, 1), has_aux=True)(m, x)
+        results.append((outs, gx, jax.tree_util.tree_leaves(nnx.state(gm, nnx.Param))))
+      (ref_out, ref_gx, ref_g), (new_out, new_gx, new_g) = results
+      for a, b in zip(new_out, ref_out):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-5, atol=1e-5)
+      _assert_allclose_to_scale(new_gx, ref_gx)
+      self.assertLen(new_g, len(ref_g))
+      for a, b in zip(new_g, ref_g):
+        _assert_allclose_to_scale(a, b)
+
   def test_init_hyper_connection_streams(self):
     """Verifies stream replication across hc_count streams."""
     rng = np.random.default_rng(42)
