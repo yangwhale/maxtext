@@ -2242,11 +2242,24 @@ class Qwen3_8RoutedExperts(nnx.Module):
           None,
           None,
       )
-    # RoutedMoE sows overflow / fallback flags; the m3 loss does not collect them, so do not leave new state.
+    # RoutedMoE sows its ragged-buffer overflow flags (one per device, unreduced) and fallback probes; the m3 loss
+    # does not collect them, so read the overflow flag here and do not leave new state behind.
+    overflow = None
+    if "moe_has_overflow" in vars(r):
+      sown = vars(r)["moe_has_overflow"]
+      sown = sown.get_value() if isinstance(sown, nnx.Variable) else sown
+      flags = [jnp.any(jnp.asarray(f)) for f in jax.tree.leaves(sown)]
+      if flags:
+        overflow = jnp.any(jnp.stack(flags))  # global reduction over every device's flag: one value on the mesh
     for name in ("moe_has_overflow", "moe_dropless_fallback", "moe_required_rbf", "moe_max_load_ratio", "moe_dropped_frac"):
       if name in vars(r):
         delattr(r, name)
-    return out.astype(hidden_states.dtype)
+    out = out.astype(hidden_states.dtype)
+    if overflow is not None:
+      # A token dropped by the bounded ragged buffer must not pass silently: poison the whole layer output so the
+      # loss of the step becomes NaN.
+      out = jnp.where(overflow, jnp.asarray(jnp.nan, out.dtype), out)
+    return out
 
 
 class Qwen3_8TopKRouter(nnx.Module):
