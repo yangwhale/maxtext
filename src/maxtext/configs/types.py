@@ -2810,6 +2810,16 @@ class Qwen3_8FlashNext(BaseModel):
           " the compute dtype (no float32 copies of the residual are saved or re-read in the backward pass)."
       ),
   )
+  hc_kernel: Literal["jax", "pallas"] = Field(
+      "jax",
+      description=(
+          "Qwen3.8 hyper-connection pre-block mix (grouped RMSNorm, low-rank stream gate, stream mean, injection"
+          " gate): 'jax' (default) uses the XLA path selected by hc_fused; 'pallas' runs forward and backward as"
+          " Pallas TPU kernels that read/write the [tokens, hc_count * emb_dim] residual in the compute dtype only and"
+          " accumulate the parameter gradients per device in-kernel (one cross-device reduction per parameter)."
+          " Numerics/performance only; no parameter or checkpoint change."
+      ),
+  )
   qwen_moe_routed_impl: bool = Field(
       False,
       description=(
